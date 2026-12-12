@@ -5,11 +5,20 @@ import "./ambient/fdo-host";
 import {Communicator} from "./Communicator";
 import {PluginRegistry} from "./PluginRegistry";
 import { SecretStore, SSHClient } from "./utils/hostServices";
+import { disposeScopedProcesses } from "./utils/scopedProcesses";
 import type { RenderOnLoadOutput } from "./types";
 import { createNoopRenderOnLoadSource, resolveRenderOnLoadSource } from "./utils/renderOnLoad";
 import { SDK_API_VERSION } from "./version";
 
 export { SecretStore, SSHClient, HostServiceError } from "./utils/hostServices";
+export {
+    requestScopedProcessStart, requestScopedProcessStop, ScopedProcessError,
+} from "./utils/scopedProcesses";
+export type {
+    ScopedProcessStartPayload, ScopedProcessStartOptions, ScopedProcessTerminal,
+    ScopedProcessSession, ScopedProcessEvent, ScopedProcessOutput, ScopedProcessGap,
+    ScopedProcessesConfiguration, ScopedProcessOperation,
+} from "./utils/scopedProcesses";
 export { atomicWriteFile, atomicWriteFileSync } from "./utils/atomic";
 export { BLUEPRINT_V6_ICON_NAMES, isBlueprintV6IconName } from "./utils/blueprintIcons";
 export {
@@ -193,7 +202,7 @@ export class FDO_SDK {
         let reject!: (error: Error) => void;
         this.disposal = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
         this.communicator.dispose();
-        void this.lifecycle.dispose().then(report => {
+        void Promise.all([this.lifecycle.dispose(), disposeScopedProcesses()]).then(([report]) => {
             this._logger.close();
             if (!report.success) reject(new Error(report.timedOut ? "Plugin cleanup deadline exceeded." : "Plugin cleanup failed."));
             else resolve();
