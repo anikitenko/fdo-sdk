@@ -47,6 +47,7 @@ const KNOWN_PLUGIN_CAPABILITIES = new Set<PluginCapability>([
     "system.host.write",
     "system.hosts.write",
     "system.process.exec",
+    "system.process.start",
 ]);
 const STORAGE_BACKEND_CAPABILITY_PREFIX = "storage.";
 const HOST_PRIVILEGED_ACTION_SYSTEM_CLIPBOARD_READ = "system.clipboard.read";

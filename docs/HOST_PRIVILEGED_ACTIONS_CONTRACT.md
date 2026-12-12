@@ -8,6 +8,70 @@ Universal secrets and builtin SSH use a separate authenticated backend service b
 
 The contract includes base-plus-operation permissions (`secrets.use` and `ssh.use`), host-owned storage and profiles, credential references, trust verification, profile reuse for Git with separate consumer authorization, Git transport requirements, and minor release compatibility. The SDK facade requires host implementation. Current FDO hosts provide profile-backed Git through the existing Git operator path. This SDK does not ship a Git transport or a dedicated Git client; see the canonical service contract for host grants and profile matching.
 
+## Backend process sessions
+
+`requestScopedProcessExec` remains a buffered, completion-based operation.
+Use `requestScopedProcessStart(scopeId, payload, options?)` for a foreground child
+that must stay alive while the plugin observes output. This backend-only API uses
+the private worker bridge, not the iframe privileged-action union.
+
+- Require `system.process.start`, `system.process.exec` and
+  `system.process.scope.<scopeId>`. Existing process bundles do not add Start.
+- Payload fields are `command`, `args`, `cwd`, `env`, `timeoutMs`, `input` and
+  `reason`. Stdin is UTF-8 and closes after that initial input. Shell execution,
+  interactive stdin, `dryRun` and `encoding` are unsupported.
+- Options are `output?: boolean` (default false) and `correlationId?: string`.
+  Correlation IDs use 1–80 ASCII letters, digits or hyphens.
+- Start returns `PrivilegedActionResponse<ScopedProcessSession>` after spawn,
+  not after application readiness. Never automatically retry a lost Start.
+- A session contains an opaque `sessionId`, an `exited` promise, optional
+  single-consumer `events: AsyncIterable<ScopedProcessEvent>`, and
+  `unsubscribe(): Promise<void>`. Keep handles in the backend. An iframe handler
+  may return plain state or the ID, not the handle, promise or iterator.
+- Output events contain `type: "output"`, `sessionId`, `stream`,
+  a per-stream `sequence` and UTF-8 text `data`. Chunks are not lines.
+  Readiness parsing belongs to the plugin; reassemble partial lines.
+- Queues retain 128 KiB of raw output at each of the host and SDK, at most 256
+  data records each, plus one in-flight packet of at most 32 KiB.
+  Slow consumers lose oldest data and receive `type: "gap"` with `stream`,
+  `fromSequence`, `toSequence` and exact `droppedBytes`. A gap resets that stream's
+  UTF-8 decoder. Reset application line buffers too.
+- Final output and decoder tails precede `type: "terminal"` with `result`.
+  The independent bounded pump resolves `exited` even when nobody drains events.
+  Unsubscribe or iterator return clears output without stopping the child or
+  exit observation. There is no resubscription.
+- `requestScopedProcessStop(sessionId)` returns
+  `PrivilegedActionResponse<ScopedProcessTerminal>` only after confirmed close.
+  Repeated Stop returns the same retained outcome, without new approval.
+- Terminal fields are `sessionId`, `reason: "exited" | "stopped" | "unloaded" |
+  "timeout"`, `exitCode: number | null` and `signal: string | null`.
+  Nonzero independent exits are terminal data, not launch errors.
+  The first observed exit or accepted termination request fixes the reason.
+- Scope allowlists, argument/cwd/env validation, confirmation and existing
+  timeout ceilings still apply. TERM escalates to force-kill after one second;
+  unconfirmed termination after two seconds is `PROCESS_STOP_FAILED`, not success.
+  A session controls only the direct foreground child, never detached descendants.
+- The host terminates children on unload, disable, worker/bridge loss or shutdown,
+  independently of plugin cleanup or renderer presence. SDK disposal also requests
+  Stop. Clearing an active bridge invalidates handles with `UNAVAILABLE`; cleanup
+  can reject when termination confirmation is no longer reachable.
+- Limits are eight unacknowledged sessions per worker and 64 host-wide.
+  The SDK acknowledges outcomes only after storing them. Acknowledged Stop
+  outcomes remain for five minutes, up to 128 per instance; eviction safely returns
+  `SESSION_NOT_FOUND`. Copied or stale-instance IDs return the same error.
+- Missing optional host support returns `HOST_UNSUPPORTED`; bridge loss returns
+  `UNAVAILABLE`. Neither falls back to Exec or raw spawning. Error text, host
+  previews and audit omit args, env, stdin, reasons and raw output.
+
+See [the local readiness example](../examples/scoped-process-session.ts).
+Host bootstrap installs `PluginRegistry.configureScopedProcesses({ request })`
+before initialization. Plugins must not configure their own trusted transport.
+The host implements `process.start`, `process.next`, `process.exited`,
+`process.unsubscribe`, `process.ack` and `process.stop` with plain IPC records.
+Publish the additive SDK first; pin and recheck Core next; release Core before
+enabling session-using plugins. Merging, version selection and publication belong
+to the maintainer.
+
 ## Goal
 
 Allow narrowly scoped privileged operations without granting plugins broad filesystem escape from `PLUGIN_HOME`.

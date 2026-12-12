@@ -155,6 +155,7 @@ export type PluginCapability =
     | "system.host.write"
     | "system.hosts.write"
     | "system.process.exec"
+    | "system.process.start"
     | FilesystemScopeCapability
     | ProcessScopeCapability;
 

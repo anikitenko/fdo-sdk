@@ -2,6 +2,7 @@ import {applyDecoratedRegistrations} from "./decorators/Registration";
 import {configureSharedLogic, dispatchSharedLogic, cancelSharedLogicInvocation, SharedLogicConfiguration, SharedLogicInvocation} from "./SharedLogic";
 import path from "path";
 import { configureHostServices } from "./utils/hostServices";
+import { configureScopedProcesses, disposeScopedProcesses, ScopedProcessesConfiguration } from "./utils/scopedProcesses";
 import { FDO_SDK } from "./index";
 import { PluginMetadata } from "./PluginMetadata";
 import {
@@ -73,6 +74,10 @@ export class PluginRegistry {
 
     public static configureHostServices(configuration: HostServicesConfiguration | null): void {
         configureHostServices(configuration);
+    }
+
+    public static configureScopedProcesses(configuration: ScopedProcessesConfiguration | null): void {
+        configureScopedProcesses(configuration);
     }
 
     public static configureStorage(configuration: StorageConfiguration): void {
@@ -354,6 +359,7 @@ export class PluginRegistry {
         let reject!: (error: Error) => void;
         this.shutdownPromise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
         const operations: Promise<unknown>[] = [];
+        operations.push(disposeScopedProcesses());
         for (const store of Object.values(stores)) {
             try { store.beginShutdown?.(); } catch (error) { operations.push(Promise.reject(error)); }
         }
@@ -374,6 +380,7 @@ export class PluginRegistry {
                 this.pluginMetadata = null;
                 configureHostServices(null);
                 configureSharedLogic(null);
+                configureScopedProcesses(null);
             }
             if (results.some(result => result.status === 'rejected')) reject(new Error("Plugin shutdown failed."));
             else resolve();
@@ -385,6 +392,7 @@ export class PluginRegistry {
         const disposal = this.shutdown();
         configureHostServices(null);
         configureSharedLogic(null);
+        configureScopedProcesses(null);
         this.pluginInstance = null;
         this.pluginMetadata = null;
         this.diagnosticsState = this.createDiagnosticsState();
