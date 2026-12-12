@@ -1,6 +1,6 @@
 import {
     requestScopedProcessStart, requestScopedProcessStop, ScopedProcessSession,
-} from "../src";
+} from "@anikitenko/fdo-sdk";
 
 // The host must configure a local-demo scope for this Node executable and cwd,
 // then grant system.process.start, system.process.exec and system.process.scope.local-demo.
