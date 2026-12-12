@@ -50,6 +50,7 @@ const validId = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0
 let configuration: ScopedProcessesConfiguration | undefined;
 let closing = false;
 const sessions = new Map<string, { invalidate(): void; stop(): Promise<unknown> }>();
+const starts = new Set<Promise<PrivilegedActionResponse<ScopedProcessSession>>>();
 
 export function configureScopedProcesses(value: ScopedProcessesConfiguration | null): void {
     if (value !== null && typeof value?.request !== "function") throw new ScopedProcessError("INVALID_REQUEST");
@@ -66,7 +67,10 @@ export async function disposeScopedProcesses(): Promise<void> {
     const current = configuration;
     closing = true;
     const stopping = [...sessions.values()].map(session => session.stop());
-    try { await Promise.all(stopping); }
+    try {
+        const [, launched] = await Promise.all([Promise.all(stopping), Promise.all([...starts])]);
+        if (launched.some(response => !response.ok && response.code === "PROCESS_STOP_FAILED")) throw new ScopedProcessError("PROCESS_STOP_FAILED");
+    }
     finally { if (configuration === current) configureScopedProcesses(null); }
 }
 
@@ -83,11 +87,18 @@ function terminal(value: unknown, sessionId: string): ScopedProcessTerminal {
     }
     return { sessionId, reason: value.reason, exitCode: value.exitCode, signal: value.signal };
 }
+async function stopSession(adapter: ScopedProcessesConfiguration, sessionId: string): Promise<ScopedProcessTerminal> {
+    try {
+        const reply = await adapter.request("process.stop", { sessionId });
+        if (!record(reply) || reply.ok !== true) throw new ScopedProcessError(record(reply) ? reply.code : "UNAVAILABLE");
+        return terminal(reply.result, sessionId);
+    } catch (error) { throw new ScopedProcessError(record(error) ? error.code : "UNAVAILABLE"); }
+}
 async function request(adapter: ScopedProcessesConfiguration, operation: ScopedProcessOperation, payload: unknown): Promise<unknown> {
     if (configuration !== adapter) throw new ScopedProcessError("UNAVAILABLE");
     try {
         const result = await adapter.request(operation, payload);
-        if (configuration !== adapter) throw new ScopedProcessError("UNAVAILABLE");
+        if (configuration !== adapter && operation !== "process.start") throw new ScopedProcessError("UNAVAILABLE");
         return result;
     } catch (error) { throw new ScopedProcessError(record(error) ? error.code : "UNAVAILABLE"); }
 }
@@ -108,10 +119,7 @@ function observe(sessionId: string, output: boolean, adapter: ScopedProcessesCon
         queue.clear(); ended = true; reject(unavailable); wake?.();
     };
     let stopping: Promise<unknown> | undefined;
-    const resource = { invalidate, stop: () => stopping ||= request(adapter, "process.stop", { sessionId }).then(reply => {
-        if (!record(reply) || reply.ok !== true) throw new ScopedProcessError(record(reply) ? reply.code : "UNAVAILABLE");
-        return terminal(reply.result, sessionId);
-    }) };
+    const resource = { invalidate, stop: () => stopping ||= stopSession(adapter, sessionId) };
     sessions.set(sessionId, resource);
     const unsubscribe = async () => {
         if (!subscribed) return;
@@ -213,7 +221,16 @@ function observe(sessionId: string, output: boolean, adapter: ScopedProcessesCon
     };
 }
 
-export async function requestScopedProcessStart(
+export function requestScopedProcessStart(
+    scopeId: string, payload: ScopedProcessStartPayload, options: ScopedProcessStartOptions = {}
+): Promise<PrivilegedActionResponse<ScopedProcessSession>> {
+    const pending = startScopedProcess(scopeId, payload, options);
+    starts.add(pending);
+    void pending.then(() => starts.delete(pending), () => starts.delete(pending));
+    return pending;
+}
+
+async function startScopedProcess(
     scopeId: string, payload: ScopedProcessStartPayload, options: ScopedProcessStartOptions = {}
 ): Promise<PrivilegedActionResponse<ScopedProcessSession>> {
     const correlationId = validId(options?.correlationId) ? options.correlationId : randomUUID();
@@ -235,6 +252,12 @@ export async function requestScopedProcessStart(
             requireCapability(`system.process.scope.${scopeId}`, "start scoped processes");
         } catch { return failure("CAPABILITY_DENIED", correlationId); }
         const response = await request(adapter, "process.start", { scopeId, payload, output: options.output === true, correlationId });
+        if (configuration !== adapter || closing) {
+            if (record(response) && response.ok === true && validId(response.result?.sessionId)) {
+                await stopSession(adapter, response.result.sessionId);
+            }
+            return failure("UNAVAILABLE", correlationId);
+        }
         if (!record(response)) return failure("INVALID_REQUEST", correlationId);
         if (response.ok !== true) return failure(response.code, correlationId);
         if (!validId(response.result?.sessionId)) return failure("INVALID_REQUEST", correlationId);

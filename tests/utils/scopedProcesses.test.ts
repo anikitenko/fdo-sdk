@@ -174,6 +174,56 @@ test("disposal waits for confirmed Stop and blocks new Starts while closing", as
     expect(host.request.mock.calls.filter(([op]) => op === "process.stop")).toHaveLength(1);
 });
 
+test.each([true, false])("disposal waits for a pending Start with confirmed termination: %s", async confirmed => {
+    const host = transport();
+    const launch = deferred<unknown>(), stopping = deferred<void>(), stopped = deferred<unknown>();
+    host.request.mockImplementation(async operation => {
+        if (operation === "process.start") return launch.promise;
+        if (operation === "process.stop") { stopping.resolve(); return stopped.promise; }
+        throw new Error("Unexpected observation.");
+    });
+    PluginRegistry.configureCapabilities({ granted: [...grants] });
+    PluginRegistry.configureScopedProcesses({ request: host.request });
+    const starting = requestScopedProcessStart("demo", payload);
+    let disposed = false;
+    const disposal = disposeScopedProcesses().then(() => { disposed = true; });
+    void disposal.catch(() => {});
+    launch.resolve({ ok: true, result: { sessionId: result.sessionId } });
+    await stopping.promise;
+    expect(disposed).toBe(false);
+    stopped.resolve(confirmed
+        ? { ok: true, result: { ...result, reason: "stopped" } }
+        : { ok: false, code: "PROCESS_STOP_FAILED" });
+    expect(await starting).toMatchObject({ ok: false, code: confirmed ? "UNAVAILABLE" : "PROCESS_STOP_FAILED" });
+    if (confirmed) await disposal;
+    else await expect(disposal).rejects.toMatchObject({ code: "PROCESS_STOP_FAILED" });
+});
+
+test("replacing an adapter stops a late successful Start through its original endpoint", async () => {
+    const host = transport(), launch = deferred<unknown>(), replacement = transport();
+    host.request.mockImplementation(async operation => {
+        if (operation === "process.start") return launch.promise;
+        if (operation === "process.stop") return { ok: true, result: { ...result, reason: "stopped" } };
+        throw new Error("Unexpected observation.");
+    });
+    PluginRegistry.configureCapabilities({ granted: [...grants] });
+    PluginRegistry.configureScopedProcesses({ request: host.request });
+    const starting = requestScopedProcessStart("demo", payload);
+    PluginRegistry.configureScopedProcesses({ request: replacement.request });
+    launch.resolve({ ok: true, result: { sessionId: result.sessionId } });
+    expect(await starting).toMatchObject({ ok: false, code: "UNAVAILABLE" });
+    expect(host.request.mock.calls.filter(([op]) => op === "process.stop")).toHaveLength(1);
+    expect(replacement.request).not.toHaveBeenCalled();
+});
+
+test("clearing the registry preserves confirmed cleanup while invalidating observations", async () => {
+    const host = transport(), session = await start(host, false);
+    const clearing = PluginRegistry.clearPlugin();
+    host.finish({ ...result, reason: "stopped" });
+    await expect(clearing).resolves.toBeUndefined();
+    await expect(session.exited).rejects.toMatchObject({ code: "UNAVAILABLE" });
+});
+
 test("bridge loss rejects exited with safe text rather than inventing a terminal result", async () => {
     const host = transport();
     host.request.mockImplementation(async op => {
