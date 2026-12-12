@@ -50,7 +50,8 @@ const validId = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0
 let configuration: ScopedProcessesConfiguration | undefined;
 let closing = false;
 const sessions = new Map<string, { invalidate(): void; stop(): Promise<unknown> }>();
-const starts = new Set<Promise<PrivilegedActionResponse<ScopedProcessSession>>>();
+type LaunchCleanup = { stopped?: Promise<ScopedProcessTerminal> };
+const starts = new Map<Promise<PrivilegedActionResponse<ScopedProcessSession>>, LaunchCleanup>();
 
 export function configureScopedProcesses(value: ScopedProcessesConfiguration | null): void {
     if (value !== null && typeof value?.request !== "function") throw new ScopedProcessError("INVALID_REQUEST");
@@ -67,9 +68,10 @@ export async function disposeScopedProcesses(): Promise<void> {
     const current = configuration;
     closing = true;
     const stopping = [...sessions.values()].map(session => session.stop());
+    const opening = new Map(starts);
     try {
-        const [, launched] = await Promise.all([Promise.all(stopping), Promise.all([...starts])]);
-        if (launched.some(response => !response.ok && response.code === "PROCESS_STOP_FAILED")) throw new ScopedProcessError("PROCESS_STOP_FAILED");
+        await Promise.all([...stopping, ...opening.keys()]);
+        await Promise.all([...opening.values()].map(launch => launch.stopped));
     }
     finally { if (configuration === current) configureScopedProcesses(null); }
 }
@@ -224,14 +226,15 @@ function observe(sessionId: string, output: boolean, adapter: ScopedProcessesCon
 export function requestScopedProcessStart(
     scopeId: string, payload: ScopedProcessStartPayload, options: ScopedProcessStartOptions = {}
 ): Promise<PrivilegedActionResponse<ScopedProcessSession>> {
-    const pending = startScopedProcess(scopeId, payload, options);
-    starts.add(pending);
+    const launch: LaunchCleanup = {};
+    const pending = startScopedProcess(scopeId, payload, options, launch);
+    starts.set(pending, launch);
     void pending.then(() => starts.delete(pending), () => starts.delete(pending));
     return pending;
 }
 
 async function startScopedProcess(
-    scopeId: string, payload: ScopedProcessStartPayload, options: ScopedProcessStartOptions = {}
+    scopeId: string, payload: ScopedProcessStartPayload, options: ScopedProcessStartOptions, launch: LaunchCleanup
 ): Promise<PrivilegedActionResponse<ScopedProcessSession>> {
     const correlationId = validId(options?.correlationId) ? options.correlationId : randomUUID();
     const adapter = configuration;
@@ -254,7 +257,8 @@ async function startScopedProcess(
         const response = await request(adapter, "process.start", { scopeId, payload, output: options.output === true, correlationId });
         if (configuration !== adapter || closing) {
             if (record(response) && response.ok === true && validId(response.result?.sessionId)) {
-                await stopSession(adapter, response.result.sessionId);
+                launch.stopped = stopSession(adapter, response.result.sessionId);
+                await launch.stopped;
             }
             return failure("UNAVAILABLE", correlationId);
         }

@@ -174,7 +174,8 @@ test("disposal waits for confirmed Stop and blocks new Starts while closing", as
     expect(host.request.mock.calls.filter(([op]) => op === "process.stop")).toHaveLength(1);
 });
 
-test.each([true, false])("disposal waits for a pending Start with confirmed termination: %s", async confirmed => {
+test.each(["stopped", "PROCESS_STOP_FAILED", "UNAVAILABLE"])("pending-Start disposal propagates termination outcome: %s", async outcome => {
+    const confirmed = outcome === "stopped";
     const host = transport();
     const launch = deferred<unknown>(), stopping = deferred<void>(), stopped = deferred<unknown>();
     host.request.mockImplementation(async operation => {
@@ -193,10 +194,10 @@ test.each([true, false])("disposal waits for a pending Start with confirmed term
     expect(disposed).toBe(false);
     stopped.resolve(confirmed
         ? { ok: true, result: { ...result, reason: "stopped" } }
-        : { ok: false, code: "PROCESS_STOP_FAILED" });
-    expect(await starting).toMatchObject({ ok: false, code: confirmed ? "UNAVAILABLE" : "PROCESS_STOP_FAILED" });
+        : { ok: false, code: outcome });
+    expect(await starting).toMatchObject({ ok: false, code: confirmed ? "UNAVAILABLE" : outcome });
     if (confirmed) await disposal;
-    else await expect(disposal).rejects.toMatchObject({ code: "PROCESS_STOP_FAILED" });
+    else await expect(disposal).rejects.toMatchObject({ code: outcome });
 });
 
 test("replacing an adapter stops a late successful Start through its original endpoint", async () => {
