@@ -356,3 +356,25 @@ describe('communicator disconnect safety', () => {
         delete (process.parentPort as any).off;
     });
 });
+
+test("UI replies echo only the outer request ID even when handlers finish out of order", async () => {
+    vi.clearAllMocks();
+    const communicator = new Communicator();
+    const receive = mockOnMessage.mock.calls[0][1];
+    let finish!: (value: string) => void;
+    vi.mocked(PluginRegistry.callHandler).mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce("ready");
+    for (const requestId of ["worker:1", "worker:2"]) {
+        receive({data:{message: MESSAGE_TYPE.UI_MESSAGE, requestId, content:{handler:"status", requestId:"spoof"}}});
+    }
+    await Promise.resolve();
+    finish("late");
+    await Promise.resolve();
+    expect(mockPostMessage.mock.calls.map(([value]) => value)).toEqual([
+        {type:MESSAGE_TYPE.UI_MESSAGE, requestId:"worker:2", response:"ready"},
+        {type:MESSAGE_TYPE.UI_MESSAGE, requestId:"worker:1", response:"late"},
+    ]);
+    receive({data:{message: MESSAGE_TYPE.UI_MESSAGE, requestId:"bad\nid"}});
+    expect(PluginRegistry.callHandler).toHaveBeenCalledTimes(2);
+    communicator.dispose();
+});

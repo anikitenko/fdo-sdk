@@ -16,7 +16,10 @@ export default defineConfig({
         branches: 80,
         functions: 80,
         lines: 80,
-        statements: 80
+        statements: 80,
+        "src/utils/{processDiagnostics,processOperationContract,scopedProcesses,scopedProcessQueue}.ts": {
+          statements: 100, branches: 100, functions: 100, lines: 100, perFile: true
+        }
       }
     },
     alias: {

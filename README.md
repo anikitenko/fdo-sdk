@@ -173,6 +173,13 @@ Core capabilities:
 - `system.fs.scope.<scope-id>` - host-defined scoped permission for `system.fs.mutate`
 - `system.process.exec` - required for host-mediated process execution
 - `system.process.scope.<scope-id>` - host-defined scoped permission for `system.process.exec`
+- `system.process.start` - start a scoped foreground process
+- `system.process.start.elevated` - request administrator approval for an elevated command
+- `system.process.session.elevated` - request reuse of approval within one fixed operation, subject to host and user consent
+
+For command lifetimes, readiness, rollback and safe recovery, see
+[scoped process operations](docs/SCOPED_PROCESS_OPERATIONS.md) and the
+[typed examples](examples/scoped-process-operation.ts).
 
 Privileged action contracts:
 
