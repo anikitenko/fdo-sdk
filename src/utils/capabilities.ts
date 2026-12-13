@@ -72,7 +72,8 @@ function buildMissingCapabilityErrorMessage(capability: PluginCapability, action
 
 function getCapabilityPrerequisites(capability: string): string[] {
     const prerequisites = new Set<string>();
-    if (capability === "system.process.start") prerequisites.add("system.process.exec");
+    if (capability === "system.process.start.elevated") prerequisites.add("system.process.start");
+    if (capability === "system.process.start" || capability === "system.process.start.elevated") prerequisites.add("system.process.exec");
     if (capability.startsWith("plugins.shared.call.")) prerequisites.add("plugins.shared.use");
     if (capability.startsWith("secrets.") && capability !== "secrets.use") prerequisites.add("secrets.use");
     if (capability.startsWith("ssh.") && capability !== "ssh.use") prerequisites.add("ssh.use");
@@ -511,6 +512,13 @@ export function describeCapability(capability: PluginCapability | string): Capab
             label: "Hosts Write",
             description: "Allows host-mediated hosts-file writes and broad privileged filesystem entry for scoped mutations.",
             category: "hosts",
+        };
+    }
+
+    if (capability === "system.process.start.elevated") {
+        return {
+            capability, label: "Elevated Scoped Process Sessions", category: "process",
+            description: "Allows a plugin to request administrator approval for a scoped process session.",
         };
     }
 
