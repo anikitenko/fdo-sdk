@@ -23,8 +23,9 @@ export type {
 } from "./utils/scopedProcesses";
 export type {
     ScopedProcessCommand, ScopedProcessPlan, ScopedProcessReceipt, ScopedProcessStatus,
-    ScopedProcessIssue, ScopedProcessOperationRequest,
+    ScopedProcessIssue, ScopedProcessOperationRequest, ScopedProcessStepResult, ScopedProcessStage,
 } from "./utils/processOperationContract";
+export type { ScopedProcessFailureCode, ScopedProcessResponse, ScopedProcessScopeReason } from "./utils/processDiagnostics";
 export { atomicWriteFile, atomicWriteFileSync } from "./utils/atomic";
 export { BLUEPRINT_V6_ICON_NAMES, isBlueprintV6IconName } from "./utils/blueprintIcons";
 export {

@@ -11,6 +11,7 @@ const network = {scopeId: "network-demo", command: "/opt/demo/network", elevated
 const plan: ScopedProcessPlan = {
     primary: {scopeId: "tunnel-demo", command: "/opt/demo/tunnel", elevated: true},
     readyWhen: "Connection Established",
+    timeouts: {approval: 90000, readiness: 30000, stop: 5000, cleanup: 25000, release: 5000},
     setup: [
         {...network, args: ["add", "office"]},
         {...network, args: ["refresh"]},
@@ -29,7 +30,7 @@ export function registerTunnelHandlers() {
     PluginRegistry.registerHandler("tunnel.connect", async () => {
         const reply = await requestScopedProcessOperationStart(plan);
         if (!reply.ok) return reply; // On TIMEOUT use correlationId to look up the operation.
-        return {operationId: reply.result!.operationId};
+        return {operationId: reply.result.operationId};
     });
     PluginRegistry.registerHandler("tunnel.reconcile", () => listScopedProcessOperations());
     for (const [name, action] of [
@@ -42,4 +43,29 @@ export function registerTunnelHandlers() {
             return action(id);
         });
     }
+}
+
+// A local preview service needs a different readiness marker and no administrator approval.
+// Only unregister a preview that this operation registered successfully.
+export const previewService: ScopedProcessPlan = {
+    primary: {scopeId: "preview", command: "/opt/demo/preview", args: ["serve"]},
+    readyWhen: "Listening on",
+    timeouts: {start: 5000, readiness: 15000, stop: 3000, cleanup: 5000},
+    setup: [{scopeId: "catalog", command: "/opt/demo/catalog", args: ["register", "preview"]}],
+    cleanup: [{
+        scopeId: "catalog", command: "/opt/demo/catalog", args: ["unregister", "preview"],
+        ifSetupSucceeded: 0,
+    }],
+};
+
+// A finite job has no readiness marker and a bounded runtime.
+export const buildJob: ScopedProcessPlan = {
+    primary: {scopeId: "build", command: "/opt/demo/compiler", args: ["build"], timeoutMs: 120000},
+};
+
+export async function inspectJob(id: string) {
+    const reply = await getScopedProcessOperationStatus(id);
+    if (!reply.ok) return {code: reply.code, reason: reply.reason, retrySafe: false};
+    const {phase, failure, stopFailure, cleanupFailures, releaseFailure, steps, retrySafe} = reply.result;
+    return {phase, failure, stopFailure, cleanupFailures, releaseFailure, steps, retrySafe: retrySafe === true};
 }

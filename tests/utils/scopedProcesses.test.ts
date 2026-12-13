@@ -96,8 +96,8 @@ test("pump completes independently of iteration and decodes stream-local split U
     host.finish();
     expect(await session.exited).toEqual(result);
     const events = await drain(session);
-    expect(events.filter(event => event.type === "output" && event.stream === "stdout").map(event => event.data).join("")).toBe("ready ✓\n");
-    expect(events.filter(event => event.type === "output" && event.stream === "stderr").map(event => event.data).join("")).toBe("diagnostic\n�");
+    expect(events.flatMap(event => event.type === "output" && event.stream === "stdout" ? [event.data] : []).join("")).toBe("ready ✓\n");
+    expect(events.flatMap(event => event.type === "output" && event.stream === "stderr" ? [event.data] : []).join("")).toBe("diagnostic\n�");
     expect(events.at(-1)).toEqual({ type: "terminal", sessionId: result.sessionId, result });
     expect(host.request.mock.calls.filter(([op]) => op === "process.ack")).toHaveLength(1);
     expect(await requestScopedProcessStop(session.sessionId)).toMatchObject({ ok: true, result });
@@ -283,7 +283,7 @@ test("forwards the plugin explanation as elevation metadata", async () => {
     const elevationMessage = "Create the VPN interface.";
     const response = await requestScopedProcessStart("demo", payload, { elevated: true, elevationMessage });
     expect(request).toHaveBeenCalledWith("process.start", expect.objectContaining({ payload, elevated: true, elevationMessage }));
-    expect(response.code).toBe("CANCELLED");
+    expect(response).toMatchObject({ok:false,code:"CANCELLED"});
 });
 
 test.each([
@@ -295,4 +295,94 @@ test.each([
     PluginRegistry.configureScopedProcesses({ request });
     expect(await requestScopedProcessStart("demo", payload, options)).toMatchObject({ ok: false, code: "INVALID_REQUEST" });
     expect(request).not.toHaveBeenCalled();
+});
+
+test("rejects an invalid host configuration without replacing the current adapter", async () => {
+    const host = transport();
+    PluginRegistry.configureScopedProcesses({request:host.request});
+    expect(() => PluginRegistry.configureScopedProcesses({request:host.request,requestOperationV1:123} as never)).toThrow();
+    expect(await requestScopedProcessStop("")).toMatchObject({code:"INVALID_REQUEST"});
+});
+
+test.each([
+    null, {event:{}}, {event:{sessionId:result.sessionId,stream:"file"}},
+    {event:output("stdout",2,"out of order")},
+    {event:{...output("stdout",0,"x"),dataBase64:"!!"}},
+    {event:{type:"gap",sessionId:result.sessionId,stream:"stdout",fromSequence:0,toSequence:1,droppedBytes:0}},
+    {event:{type:"terminal",sessionId:result.sessionId,result:{...result,signal:"private"}}},
+    {event:{type:"terminal",sessionId:result.sessionId,result:{...result,signal:"SIGTERM"}}},
+])("a corrupt stream fails both observers and requests stop once %#", async reply => {
+    const host = transport();
+    const session = await start(host);
+    const reading = drain(session);
+    if (reply) host.send(reply.event);
+    else {
+        host.request.mockResolvedValueOnce(null);
+        host.send(output("stdout",0,"ok"));
+    }
+    await expect(session.exited).rejects.toMatchObject({code:"INVALID_REQUEST"});
+    await expect(reading).rejects.toMatchObject({code:"INVALID_REQUEST"});
+    expect(host.request.mock.calls.filter(([op])=>op==="process.stop")).toHaveLength(1);
+    host.finish();
+});
+
+test("an unexpected packet decoding error has a sanitized failure", async () => {
+    const host = transport(), session = await start(host);
+    host.send({get sessionId(){throw Error("private");}});
+    await expect(session.exited).rejects.toMatchObject({code:"UNAVAILABLE"});
+    host.finish();
+});
+
+test("pending replies yield to other requests and terminal delivery can race unsubscribe", async () => {
+    vi.useFakeTimers();
+    try {
+        const host = transport();
+        const session = await start(host);
+        host.request.mockResolvedValueOnce({pending:true});
+        host.send(output("stderr",0,"progress"));
+        await vi.advanceTimersByTimeAsync(21);
+        host.finish();
+        await session.unsubscribe();
+        expect(await session.exited).toEqual(result);
+    } finally { vi.useRealTimers(); }
+});
+
+test("reset with an active subscription invalidates the iterator even when stopping fails", async () => {
+    const host = transport(), session = await start(host);
+    host.request.mockRejectedValueOnce({code:"PROCESS_STOP_FAILED"});
+    PluginRegistry.configureScopedProcesses(null);
+    await expect(drain(session)).rejects.toMatchObject({code:"UNAVAILABLE"});
+    host.finish();
+});
+
+test("failed acknowledgement cannot undo observed process exit", async () => {
+    const host = transport(), session = await start(host);
+    host.request.mockRejectedValueOnce({code:"UNAVAILABLE"});
+    host.finish();
+    expect(await session.exited).toEqual(result);
+    expect(await drain(session)).toContainEqual({type:"terminal",sessionId:session.sessionId,result});
+});
+
+test("legacy controls reject malformed replies and preserve request IDs", async () => {
+    const request = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ok:true,result:{sessionId:""}})
+        .mockResolvedValueOnce(null).mockRejectedValueOnce({code:"PROCESS_STOP_FAILED"});
+    PluginRegistry.configureScopedProcesses({request});
+    PluginRegistry.configureCapabilities({granted:[...grants]});
+    expect(await requestScopedProcessStart("demo",payload,{correlationId:"job-1"})).toMatchObject({code:"INVALID_REQUEST",correlationId:"job-1"});
+    expect(await requestScopedProcessStart("demo",payload)).toMatchObject({code:"INVALID_REQUEST"});
+    expect(await requestScopedProcessStop("job")).toMatchObject({code:"INVALID_REQUEST"});
+    expect(await requestScopedProcessStop("job")).toMatchObject({code:"PROCESS_STOP_FAILED"});
+    expect(await requestScopedProcessStart("demo",{command:"relative"})).toMatchObject({code:"INVALID_REQUEST"});
+    expect(await requestScopedProcessStart("demo",payload,{correlationId:"bad id"})).toMatchObject({code:"INVALID_REQUEST"});
+    expect(request).toHaveBeenCalledTimes(4);
+});
+
+test("a rejected late start cannot affect a new worker", async () => {
+    const launch = deferred<unknown>();
+    PluginRegistry.configureCapabilities({granted:[...grants]});
+    PluginRegistry.configureScopedProcesses({request:()=>launch.promise});
+    const pending = requestScopedProcessStart("demo",payload);
+    PluginRegistry.configureScopedProcesses(null);
+    launch.resolve({ok:false,code:"ACCESS_DENIED"});
+    expect(await pending).toMatchObject({code:"UNAVAILABLE"});
 });

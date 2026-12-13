@@ -43,8 +43,11 @@ grant returns `CAPABILITY_DENIED`.
   interactive stdin, `dryRun` and `encoding` are unsupported.
 - Options are `output?: boolean` (default false) and `correlationId?: string`.
   Correlation IDs use 1–80 ASCII letters, digits or hyphens.
-- Start returns `PrivilegedActionResponse<ScopedProcessSession>` after spawn,
-  not after application readiness. Never automatically retry a lost Start.
+- Start returns `ScopedProcessResponse<ScopedProcessSession>` after spawn.
+  Readiness can occur later. Never automatically retry a lost Start.
+  A `SCOPE_VIOLATION` can include a safe `reason` such as
+  `CWD_OUTSIDE_ALLOWED_ROOTS` when the broker supplies it. See
+  [failure diagnostics](./SCOPED_PROCESS_OPERATIONS.md#failure-diagnostics-and-recovery).
 - A session contains an opaque `sessionId`, an `exited` promise, optional
   single-consumer `events: AsyncIterable<ScopedProcessEvent>`, and
   `unsubscribe(): Promise<void>`. Keep handles in the backend. An iframe handler

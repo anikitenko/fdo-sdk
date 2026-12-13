@@ -1,8 +1,9 @@
 # Scoped process operations v1
 
-Use this backend API when a plugin owns a foreground process with setup and cleanup.
+Use this backend API for a finite command, a local service, a tunnel or any
+other scoped foreground process. Setup, cleanup, readiness and elevation are optional.
 A UI handler can acknowledge Connect or Disconnect while the host waits for
-administrator consent. See the [typed example](../examples/scoped-process-operation.ts).
+administrator consent. See the [tunnel, preview service and compiler examples](../examples/scoped-process-operation.ts).
 This API requires a host that implements operations v1. Existing
 [process sessions](./HOST_PRIVILEGED_ACTIONS_CONTRACT.md#backend-process-sessions)
 keep their existing spawn and confirmed-stop semantics.
@@ -17,8 +18,11 @@ keep their existing spawn and confirmed-stop semantics.
 | `cancelScopedProcessOperation(id)` | Acknowledgement snapshot, including while waiting for approval |
 | `requestScopedProcessOperationStop(id)` | Acknowledgement snapshot, including while cleanup is running |
 
-Return only the operation ID or sanitized status to the UI. Track the highest
-revision for each ID and ignore older snapshots. On a reload, list operations
+Return only the operation ID or sanitized status to the UI. The SDK keeps up to
+64 sanitized snapshots per adapter. Late or duplicate revisions return a copy of
+the latest snapshot. A terminal operation cannot go back to an active phase.
+Each change to state or diagnostic evidence needs a higher revision.
+Elapsed time alone may increase within the same revision. Keep the same revision guard in the UI across asynchronous renders. On a reload, list operations
 before offering Connect again. Keep one status request in flight, stop polling
 terminal operations, and back off on transport errors. Surface one actionable
 failure until the state changes. A lost start receipt has its operation ID in
@@ -30,7 +34,27 @@ current 15-second UI deadline. The host must acknowledge before waiting for
 approval, readiness, process exit or cleanup. Each command's `timeoutMs` starts
 after spawn. Omit it on the primary for an unbounded foreground session.
 Setup and cleanup use bounded per-command budgets under each scope ceiling.
-The host separately bounds authorization and total cleanup time.
+The host separately bounds each stage, including authorization and total cleanup.
+
+The optional `plan.timeouts` requests independent positive integer budgets in
+milliseconds up to 2,147,483,647. Host policy supplies bounded defaults, caps
+each request and rejects unsupported budgets before execution. The SDK enforces
+the control deadline. The host enforces execution deadlines.
+
+| Budget | Starts when | Failure code |
+| --- | --- | --- |
+| `approval` | OS authorization begins | `APPROVAL_TIMEOUT` |
+| `start` | Launch begins after consent | `START_TIMEOUT` |
+| `readiness` | Spawn succeeds with a `readyWhen` marker | `READINESS_TIMEOUT` |
+| `setup` | The first setup step starts | `SETUP_TIMEOUT` |
+| `stop` | Termination begins | `STOP_TIMEOUT` |
+| `cleanup` | Cleanup begins | `CLEANUP_TIMEOUT` |
+| `release` | Authorization release begins | `RELEASE_TIMEOUT` |
+
+The earliest applicable deadline wins. A readiness deadline does not limit the
+lifetime of a healthy service. Bound each step by its remaining stage budget.
+Timeout or cancellation during approval prevents a late grant from starting a
+process. Expire that grant and report release failure if necessary.
 
 ## Plan and lifecycle
 
@@ -52,12 +76,58 @@ The host separately bounds authorization and total cleanup time.
   only runs if setup step zero succeeded. Use this to remove only resources
   created by this operation. `ignoreNonzeroExit` applies only to normal nonzero
   cleanup exits. Record denials, timeouts and signals. Continue subsequent
-  cleanup even after a failure. Preserve the original failure separately.
+  cleanup even after a failure while the budget and policy permit it. Record
+  skipped steps if ownership is absent or the budget is exhausted. Enter
+  `releasing` while ending any authorization. Preserve the original failure separately.
 - Only `stopped`, `cancelled`, `exited` and `failed` are terminal. Report
   unconfirmed termination as a failure. Return the retained outcome on repeated
   stop. Keep elapsed time, zero-based step index, primary exit code or signal,
   failure stage and cleanup failures available for diagnostics. Retain bounded
   terminal snapshots without retaining command lines, credentials or raw output.
+
+## Failure diagnostics and recovery
+
+Both session and operation calls return `ScopedProcessResponse<T>`. On rejection
+inspect `code`, optional `reason` and `correlationId`. For example a broker can
+return `code: "SCOPE_VIOLATION"` with `reason: "CWD_OUTSIDE_ALLOWED_ROOTS"`.
+The SDK recognizes top-level reasons and `details.scopeViolation.reason`.
+Show a specific remedy only when a known reason was supplied. A generic denial
+alone cannot identify whether the executable, working directory, argument,
+environment or timeout policy was responsible. The SDK discards broker messages
+and raw details. New, unrecognized failure codes become `UNKNOWN_FAILURE` so
+other operations remain visible. Reject structurally invalid snapshots and
+never infer that a failed list means no process is running.
+
+For every operation the host reports primary exit information and a bounded
+history in `steps` (up to 80 records). Use `stage`, `elapsedMs`, zero-based
+`stepIndex` for setup or cleanup, `outcome`, and the applicable code, reason,
+exit code or signal. Record `succeeded`, `failed`, `skipped`, `ignored` or
+`cancelled`. Only a normal nonzero cleanup exit explicitly tolerated by the
+plan may be `ignored`. For example, if registration succeeded and mounting
+failed, unregister the resource, skip unmounting it and still attempt the
+remaining eligible steps. Keep lifecycle diagnostics separate from live output.
+
+| Status field | Host evidence |
+| --- | --- |
+| `failure` | Original failure, including the stage and specific code such as `PROCESS_SPAWN_ENOENT` or `PROCESS_SPAWN_PERMISSION_DENIED` |
+| `stopFailure` | Later shutdown failure, even when setup already failed |
+| `cleanupFailures` | Individual cleanup failures with step numbers and exit information |
+| `authorization`, `releaseFailure` | Approval state, including expiry, revocation and failed release |
+| `terminationConfirmed`, `orphaned` | Whether the supervisor proved the child is gone or never spawned, and whether it lost ownership |
+| `retrySafe` | Explicit host confirmation that a new operation will not duplicate work or conflict with retained resources |
+
+Only offer a retry after reconciliation and explicit `retrySafe: true`. The SDK
+requires a terminal phase, confirmed termination, `orphaned: false`, inactive
+authorization and no unresolved shutdown errors. An absent field is unknown.
+Do not auto-restart a failed command. A supervisor that loses a worker must
+retain ownership, stop the child and release authorization. If it cannot prove
+termination, report `failed` with `terminationConfirmed: false`. Keep any
+orphan visible during reconciliation. Never transfer authority to a new worker.
+
+Concurrent stop calls for the same ID share the in-flight request within a
+worker. Repeated requests after the acknowledgement still reach the host.
+The host must serialize cancel, stop, natural exit and shutdown per operation
+and run cleanup only once, even across workers.
 
 ## Approval for one connection
 
