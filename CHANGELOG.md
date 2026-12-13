@@ -14,6 +14,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.11.0...fdo-sdk-v1.12.0) (2026-12-13)
+
+
+### Features
+
+* add scoped process operations and correlated UI replies ([#92](https://github.com/anikitenko/fdo-sdk/issues/92)) ([5239a6a](https://github.com/anikitenko/fdo-sdk/commit/5239a6ac8391e76a9433215555aa0f1052717612))
+
 ## [1.11.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.10.0...fdo-sdk-v1.11.0) (2026-12-13)
 
 
