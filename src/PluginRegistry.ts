@@ -1,6 +1,7 @@
 import {applyDecoratedRegistrations} from "./decorators/Registration";
 import {configureSharedLogic, dispatchSharedLogic, cancelSharedLogicInvocation, SharedLogicConfiguration, SharedLogicInvocation} from "./SharedLogic";
 import path from "path";
+import { configureAIOperations, type AIOperationsConfiguration } from "./utils/aiOperations";
 import { configureHostServices } from "./utils/hostServices";
 import { configureScopedProcesses, disposeScopedProcesses, ScopedProcessesConfiguration } from "./utils/scopedProcesses";
 import { FDO_SDK } from "./index";
@@ -74,6 +75,11 @@ export class PluginRegistry {
 
     public static configureHostServices(configuration: HostServicesConfiguration | null): void {
         configureHostServices(configuration);
+    }
+
+    /** Host bootstrap only. Bind the transport to this plugin worker. */
+    public static configureAIOperations(configuration: AIOperationsConfiguration | null): void {
+        configureAIOperations(configuration);
     }
 
     public static configureScopedProcesses(configuration: ScopedProcessesConfiguration | null): void {
@@ -359,6 +365,7 @@ export class PluginRegistry {
         let reject!: (error: Error) => void;
         this.shutdownPromise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
         const operations: Promise<unknown>[] = [];
+        configureAIOperations(null);
         operations.push(disposeScopedProcesses());
         for (const store of Object.values(stores)) {
             try { store.beginShutdown?.(); } catch (error) { operations.push(Promise.reject(error)); }

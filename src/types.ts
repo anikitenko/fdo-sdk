@@ -138,7 +138,9 @@ export type ProcessScopeCapability = `system.process.scope.${string}`;
 export type AICapability =
     | "system.ai"
     | "system.ai.assistants.list"
-    | "system.ai.request";
+    | "system.ai.request"
+    | "system.ai.browser.inspect"
+    | "system.ai.browser.interact";
 export type PluginCapability =
     | "storage"
     | "storage.json"

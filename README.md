@@ -177,6 +177,9 @@ Core capabilities:
 - `system.process.start.elevated` - request administrator approval for an elevated command
 - `system.process.session.elevated` - request reuse of approval within one fixed operation, subject to host and user consent
 
+For assistant selection, optional browser permissions, progress and cancellation, see
+[AI operations](docs/AI_OPERATIONS.md) and the [backend example](examples/ai-assistant-operation.ts).
+
 For command lifetimes, readiness, rollback and safe recovery, see
 [scoped process operations](docs/SCOPED_PROCESS_OPERATIONS.md) and the
 [typed examples](examples/scoped-process-operation.ts).

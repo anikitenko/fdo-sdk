@@ -20,7 +20,8 @@ const audit: CapabilityAudit = {
 };
 const STORAGE_BACKEND_CAPABILITY_PREFIX = "storage.";
 const AI_CAPABILITY_PREFIX = "system.ai.";
-const AI_OPERATIONS = new Set(["assistants.list", "request"]);
+const AI_OPERATIONS = ["assistants.list", "request", "browser.inspect", "browser.interact"] as const;
+type AIOperationName = typeof AI_OPERATIONS[number];
 const NETWORK_CAPABILITY_PREFIX = "system.network.";
 const NETWORK_TRANSPORTS = new Set(["https", "http", "websocket", "tcp", "udp", "dns"]);
 const NETWORK_SCOPE_CAPABILITY_PREFIX = "system.network.scope.";
@@ -98,6 +99,11 @@ function getCapabilityPrerequisites(capability: string): string[] {
         && capability !== "system.ai"
     ) {
         prerequisites.add("system.ai");
+    }
+
+    if (capability === "system.ai.browser.interact") prerequisites.add("system.ai.browser.inspect");
+    if (capability === "system.ai.browser.inspect" || capability === "system.ai.browser.interact") {
+        prerequisites.add("system.ai.request");
     }
 
     if (capability.startsWith(PROCESS_SCOPE_CAPABILITY_PREFIX)) {
@@ -256,8 +262,8 @@ export function createStorageCapabilityBundle(backendId: string): PluginCapabili
 
 export function createAICapabilityBundle(
     options:
-        | Array<"assistants.list" | "request">
-        | { operations?: Array<"assistants.list" | "request"> } = ["request"]
+        | AIOperationName[]
+        | { operations?: AIOperationName[] } = ["request"]
 ): PluginCapability[] {
     const operations = Array.isArray(options)
         ? options
@@ -272,12 +278,13 @@ export function createAICapabilityBundle(
 
     const capabilities: PluginCapability[] = ["system.ai"];
     for (const operation of normalizedOperations) {
-        if (!AI_OPERATIONS.has(operation)) {
+        if (!AI_OPERATIONS.includes(operation as AIOperationName)) {
             throw new Error(
-                `Unsupported AI capability operation "${operation}". Supported operations: ${Array.from(AI_OPERATIONS).join(", ")}.`
+                `Unsupported AI capability operation "${operation}". Supported operations: ${AI_OPERATIONS.join(", ")}.`
             );
         }
-        capabilities.push(`${AI_CAPABILITY_PREFIX}${operation}` as PluginCapability);
+        const capability = `${AI_CAPABILITY_PREFIX}${operation}` as PluginCapability;
+        capabilities.push(capability, ...getCapabilityPrerequisites(capability) as PluginCapability[]);
     }
 
     return createCapabilityBundle(capabilities);
@@ -371,6 +378,17 @@ export function describeCapability(capability: PluginCapability | string): Capab
             label: "AI Assistants List",
             description: "Allows the plugin to discover host-configured AI assistants for user selection/routing.",
             category: "ai",
+        };
+    }
+
+    if (capability === "system.ai.browser.inspect" || capability === "system.ai.browser.interact") {
+        const interact = capability === "system.ai.browser.interact";
+        return {
+            capability, category: "ai",
+            label: interact ? "AI browser interaction" : "AI browser inspection",
+            description: interact
+                ? "Request changes in a selected tab. Each interaction requires separate host approval."
+                : "Request read-only analysis of a selected tab. Page content may be shared with the chosen assistant after approval.",
         };
     }
 
