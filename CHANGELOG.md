@@ -14,6 +14,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.12.0...fdo-sdk-v1.13.0) (2026-12-13)
+
+
+### Features
+
+* add host-managed AI operations and opt-in browser permissions ([#94](https://github.com/anikitenko/fdo-sdk/issues/94)) ([af5d856](https://github.com/anikitenko/fdo-sdk/commit/af5d856bbe5524cf2e9e2de828b14b31a2f22cec))
+
 ## [1.12.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.11.0...fdo-sdk-v1.12.0) (2026-12-13)
 
 
