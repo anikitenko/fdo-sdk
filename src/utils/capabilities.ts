@@ -72,6 +72,11 @@ function buildMissingCapabilityErrorMessage(capability: PluginCapability, action
 
 function getCapabilityPrerequisites(capability: string): string[] {
     const prerequisites = new Set<string>();
+    if (capability === "system.process.session.elevated") {
+        prerequisites.add("system.process.exec");
+        prerequisites.add("system.process.start");
+        prerequisites.add("system.process.start.elevated");
+    }
     if (capability === "system.process.start.elevated") prerequisites.add("system.process.start");
     if (capability === "system.process.start" || capability === "system.process.start.elevated") prerequisites.add("system.process.exec");
     if (capability.startsWith("plugins.shared.call.")) prerequisites.add("plugins.shared.use");
@@ -512,6 +517,13 @@ export function describeCapability(capability: PluginCapability | string): Capab
             label: "Hosts Write",
             description: "Allows host-mediated hosts-file writes and broad privileged filesystem entry for scoped mutations.",
             category: "hosts",
+        };
+    }
+
+    if (capability === "system.process.session.elevated") {
+        return {
+            capability, label: "Reuse approval for one connection", category: "process",
+            description: "Request one administrator approval for a fixed set of scoped commands through cleanup. Requires host consent.",
         };
     }
 

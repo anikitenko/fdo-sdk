@@ -157,6 +157,7 @@ export type PluginCapability =
     | "system.process.exec"
     | "system.process.start"
     | "system.process.start.elevated"
+    | "system.process.session.elevated"
     | FilesystemScopeCapability
     | ProcessScopeCapability;
 
@@ -490,6 +491,7 @@ export type NullableSerializedRenderPayload = {
 };
 
 export type HostResponseEnvelope<TResponse = unknown> = {
+    requestId?: string;
     type: MESSAGE_TYPE;
     response: TResponse;
 };

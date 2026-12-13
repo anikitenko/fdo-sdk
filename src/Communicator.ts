@@ -110,7 +110,9 @@ export class Communicator extends EventEmitter {
                 const validatedMessage = validateHostMessageEnvelope(data);
                 this.getLogger().log(`Received from main process: ${validatedMessage.message}`);
                 this.getLogger().event("ipc.message.received", { type: validatedMessage.message });
-                this.emit(validatedMessage.message, validatedMessage.content);
+                const {message, content, requestId} = validatedMessage;
+                if (requestId === undefined) this.emit(message, content);
+                else this.emit(message, content, requestId);
             } catch (error) {
                 this.getLogger().error(new Error(`Ignoring invalid host message: ${error}`));
             }
@@ -192,7 +194,7 @@ export class Communicator extends EventEmitter {
         });
 
         // 🔹 UI ↔ Plugin Communication
-        this.on(MESSAGE_TYPE.UI_MESSAGE, async (data) => {
+        this.on(MESSAGE_TYPE.UI_MESSAGE, async (data, requestId?: string) => {
             const correlationId = this.getLogger().event("ui.message.response.start");
             let response: UIMessageResponse;
 
@@ -216,6 +218,7 @@ export class Communicator extends EventEmitter {
 
             this.sendMessage({
                 type: MESSAGE_TYPE.UI_MESSAGE,
+                ...(requestId !== undefined ? { requestId } : {}),
                 response
             });
         });

@@ -13,12 +13,18 @@ import { SDK_API_VERSION } from "./version";
 export { SecretStore, SSHClient, HostServiceError } from "./utils/hostServices";
 export {
     requestScopedProcessStart, requestScopedProcessStop, ScopedProcessError,
+    requestScopedProcessOperationStart, getScopedProcessOperationStatus, listScopedProcessOperations,
+    requestScopedProcessOperationStop, cancelScopedProcessOperation,
 } from "./utils/scopedProcesses";
 export type {
     ScopedProcessStartPayload, ScopedProcessStartOptions, ScopedProcessTerminal,
     ScopedProcessSession, ScopedProcessEvent, ScopedProcessOutput, ScopedProcessGap,
     ScopedProcessesConfiguration, ScopedProcessOperation,
 } from "./utils/scopedProcesses";
+export type {
+    ScopedProcessCommand, ScopedProcessPlan, ScopedProcessReceipt, ScopedProcessStatus,
+    ScopedProcessIssue, ScopedProcessOperationRequest,
+} from "./utils/processOperationContract";
 export { atomicWriteFile, atomicWriteFileSync } from "./utils/atomic";
 export { BLUEPRINT_V6_ICON_NAMES, isBlueprintV6IconName } from "./utils/blueprintIcons";
 export {

@@ -11,6 +11,7 @@ import {
 } from "../types";
 
 export interface HostMessageEnvelope {
+    requestId?: string;
     message: MESSAGE_TYPE;
     content?: unknown;
 }
@@ -49,6 +50,7 @@ const KNOWN_PLUGIN_CAPABILITIES = new Set<PluginCapability>([
     "system.process.exec",
     "system.process.start",
     "system.process.start.elevated",
+    "system.process.session.elevated",
 ]);
 const STORAGE_BACKEND_CAPABILITY_PREFIX = "storage.";
 const HOST_PRIVILEGED_ACTION_SYSTEM_CLIPBOARD_READ = "system.clipboard.read";
@@ -198,7 +200,12 @@ export function validateHostMessageEnvelope(message: unknown): HostMessageEnvelo
         throw new Error("Host message type is invalid.");
     }
 
+    const requestId = message.message === MESSAGE_TYPE.UI_MESSAGE ? message.requestId : undefined;
+    if (requestId !== undefined && (typeof requestId !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(requestId))) {
+        throw new Error("Invalid UI request ID.");
+    }
     return {
+        ...(requestId !== undefined ? { requestId } : {}),
         message: message.message as MESSAGE_TYPE,
         content: message.content,
     };

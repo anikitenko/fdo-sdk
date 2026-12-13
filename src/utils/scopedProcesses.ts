@@ -1,3 +1,5 @@
+import { parseProcessStatus, validateProcessPlan } from "./processOperationContract";
+import type { ScopedProcessOperationRequest, ScopedProcessPlan, ScopedProcessReceipt, ScopedProcessStatus } from "./processOperationContract";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import type { PrivilegedActionResponse, ProcessExecActionPayloadInput } from "../types";
@@ -35,12 +37,15 @@ export type ScopedProcessOperation = "process.start" | "process.next" | "process
 /** Host bootstrap only. Identity must come from the authenticated worker endpoint. */
 export type ScopedProcessesConfiguration = {
     request(operation: ScopedProcessOperation, payload: unknown): Promise<unknown>;
+    /** Optional host-owned lifecycle. Respond to control requests before waiting for OS consent. */
+    requestOperationV1?(request: ScopedProcessOperationRequest, correlationId: string): Promise<unknown>;
 };
 
 const codes = new Set(["INVALID_REQUEST", "CAPABILITY_DENIED", "CANCELLED", "SCOPE_DENIED",
     "SCOPE_VIOLATION", "PROCESS_SPAWN_ENOENT", "PROCESS_SPAWN_PERMISSION_DENIED",
     "PROCESS_SPAWN_FAILED", "PROCESS_STOP_FAILED", "SESSION_NOT_FOUND", "SESSION_LIMIT",
-    "ACCESS_DENIED", "HOST_UNSUPPORTED", "UNAVAILABLE", "BACKPRESSURE", "TIMEOUT"]);
+    "ACCESS_DENIED", "OPERATION_NOT_FOUND", "OPERATION_CONFLICT", "CWD_OUTSIDE_ALLOWED_ROOTS",
+    "COMMAND_NOT_ALLOWLISTED", "REVOKED", "HOST_UNSUPPORTED", "UNAVAILABLE", "BACKPRESSURE", "TIMEOUT"]);
 export class ScopedProcessError extends Error {
     readonly code: string;
     constructor(code: string) {
@@ -60,13 +65,19 @@ type LaunchCleanup = { stopped?: Promise<ScopedProcessTerminal> };
 const starts = new Map<Promise<PrivilegedActionResponse<ScopedProcessSession>>, LaunchCleanup>();
 
 export function configureScopedProcesses(value: ScopedProcessesConfiguration | null): void {
-    if (value !== null && typeof value?.request !== "function") throw new ScopedProcessError("INVALID_REQUEST");
+    if (value !== null && (typeof value?.request !== "function"
+        || value.requestOperationV1 !== undefined && typeof value.requestOperationV1 !== "function")) {
+        throw new ScopedProcessError("INVALID_REQUEST");
+    }
     for (const session of sessions.values()) {
         void session.stop().catch(() => {});
         session.invalidate();
     }
     sessions.clear();
-    configuration = value === null ? undefined : { request: value.request.bind(value) };
+    configuration = value === null ? undefined : {
+        request: value.request.bind(value),
+        requestOperationV1: value.requestOperationV1?.bind(value),
+    };
     closing = false;
 }
 
@@ -296,4 +307,97 @@ export async function requestScopedProcessStop(sessionId: string): Promise<Privi
             ? { ok: true, correlationId, result: terminal(response.result, sessionId) }
             : failure(response.code, correlationId);
     } catch (error) { return failure(error instanceof ScopedProcessError ? error.code : "UNAVAILABLE", correlationId); }
+}
+
+// This budget covers the IPC acknowledgement only. Approval, runtime and cleanup
+// are separate phases owned by the host, even if this worker disconnects.
+async function control<T>(
+    message: ScopedProcessOperationRequest,
+    parse: (result: unknown, adapter: ScopedProcessesConfiguration, request: ScopedProcessOperationRequest) => T
+): Promise<PrivilegedActionResponse<T>> {
+    const correlationId = message.action === "start" ? message.operationId : randomUUID();
+    const adapter = configuration;
+    if (!adapter?.requestOperationV1 || typeof document !== "undefined") return failure("HOST_UNSUPPORTED", correlationId);
+    if (closing) return failure("UNAVAILABLE", correlationId);
+    if (message.action !== "list" && !validId(message.operationId)) return failure("INVALID_REQUEST", correlationId);
+
+    if (message.action === "start") {
+        let commands;
+        try {
+            // Snapshot once so neither the caller nor a getter can change the approved plan.
+            message = structuredClone(message);
+            commands = validateProcessPlan(message.plan);
+        } catch { return failure("INVALID_REQUEST", correlationId); }
+        try {
+            requireCapability("system.process.start", "start a scoped operation");
+            requireCapability("system.process.exec", "start a scoped operation");
+            for (const command of commands) {
+                requireCapability(`system.process.scope.${command.scopeId}`, "run an operation step");
+                if (command.elevated) requireCapability("system.process.start.elevated", "elevate an operation step");
+            }
+            if (message.plan.reuseElevation) requireCapability("system.process.session.elevated", "reuse connection approval");
+        } catch { return failure("CAPABILITY_DENIED", correlationId); }
+    }
+
+    // Reads and termination remain available to the authenticated owner after revocation.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        const reply = await Promise.race([
+            adapter.requestOperationV1(message, correlationId),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new ScopedProcessError("TIMEOUT")), 5000);
+            }),
+        ]);
+        if (adapter !== configuration || closing) return failure("UNAVAILABLE", correlationId);
+        if (!record(reply) || reply.correlationId !== correlationId) return failure("INVALID_REQUEST", correlationId);
+        if (reply.ok === false) return failure(reply.code, correlationId);
+        if (reply.ok !== true) return failure("INVALID_REQUEST", correlationId);
+        try {
+            return {ok: true, correlationId, result: parse(reply.result, adapter, message)};
+        } catch { return failure("INVALID_REQUEST", correlationId); }
+    } catch (error) {
+        return failure(record(error) ? error.code : "UNAVAILABLE", correlationId);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/** Acknowledge submission before spawn. On a lost acknowledgement reconcile by correlationId; never retry blindly. */
+export function requestScopedProcessOperationStart(plan: ScopedProcessPlan): Promise<PrivilegedActionResponse<ScopedProcessReceipt>> {
+    const operationId = randomUUID();
+    return control({action: "start", operationId, plan}, (receipt, adapter, request) => {
+        if (!record(receipt) || receipt.operationId !== operationId) throw new ScopedProcessError("INVALID_REQUEST");
+        if (request.action !== "start" || !request.plan.output) return {operationId};
+        const {sessionId} = receipt;
+        if (!validId(sessionId) || sessions.has(sessionId)) throw new ScopedProcessError("INVALID_REQUEST");
+        return {operationId, session: observe(sessionId, true, adapter)};
+    });
+}
+
+function operationStatus(action: "status" | "stop" | "cancel", operationId: string) {
+    return control({action, operationId}, result => parseProcessStatus(result, operationId));
+}
+
+export function getScopedProcessOperationStatus(operationId: string): Promise<PrivilegedActionResponse<ScopedProcessStatus>> {
+    return operationStatus("status", operationId);
+}
+
+/** Idempotent acknowledgement. Wait for a terminal status before reporting completion. */
+export function requestScopedProcessOperationStop(operationId: string): Promise<PrivilegedActionResponse<ScopedProcessStatus>> {
+    return operationStatus("stop", operationId);
+}
+
+/** Cancel pending authorization or setup. Cleanup remains owned by the host. */
+export function cancelScopedProcessOperation(operationId: string): Promise<PrivilegedActionResponse<ScopedProcessStatus>> {
+    return operationStatus("cancel", operationId);
+}
+
+/** Reconcile active and recently completed operations after UI reload. */
+export function listScopedProcessOperations(): Promise<PrivilegedActionResponse<ScopedProcessStatus[]>> {
+    return control({action: "list"}, entries => {
+        if (!Array.isArray(entries) || entries.length > 64) throw new ScopedProcessError("INVALID_REQUEST");
+        const snapshots = Array.from(entries, entry => parseProcessStatus(entry, entry.operationId));
+        if (new Set(snapshots.map(entry => entry.operationId)).size !== snapshots.length) throw new ScopedProcessError("INVALID_REQUEST");
+        return snapshots;
+    });
 }

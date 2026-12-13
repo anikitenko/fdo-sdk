@@ -10,6 +10,9 @@ The contract includes base-plus-operation permissions (`secrets.use` and `ssh.us
 
 ## Backend process sessions
 
+For long approval waits, background setup, cleanup and status recovery, see
+[scoped process operations v1](./SCOPED_PROCESS_OPERATIONS.md).
+
 `requestScopedProcessExec` remains a buffered, completion-based operation.
 Use `requestScopedProcessStart(scopeId, payload, options?)` for a foreground child
 that must stay alive while the plugin observes output. This backend-only API uses
