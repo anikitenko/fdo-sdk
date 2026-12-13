@@ -253,3 +253,46 @@ test("iframe calls and unsupported Start fields fail before transport", async ()
     expect(await requestScopedProcessStart("demo", { ...payload, dryRun: true } as never)).toMatchObject({ ok: false, code: "INVALID_REQUEST" });
     expect(host.request).not.toHaveBeenCalled();
 });
+
+test.each(["CANCELLED", "ACCESS_DENIED", "HOST_UNSUPPORTED"])("elevation preserves host failure %s", async code => {
+    const request = vi.fn(async () => ({ ok: false, code }));
+    PluginRegistry.configureScopedProcesses({ request });
+    PluginRegistry.configureCapabilities({ granted: [...grants, "sudo.prompt"] });
+    expect(await requestScopedProcessStart("demo", payload, { elevated: true })).toMatchObject({ code: "CAPABILITY_DENIED" });
+    expect(request).not.toHaveBeenCalled();
+    PluginRegistry.configureCapabilities({ granted: [...grants, "system.process.start.elevated"] });
+    expect(await requestScopedProcessStart("demo", payload, { elevated: true })).toMatchObject({ ok: false, code });
+    expect(request).toHaveBeenCalledWith("process.start", expect.objectContaining({ elevated: true }));
+    await requestScopedProcessStart("demo", payload, { elevated: false });
+    expect(request).toHaveBeenLastCalledWith("process.start", {
+        scopeId: "demo", payload, output: false, correlationId: expect.any(String),
+    });
+});
+
+test("elevated Start is declarable and requires both ordinary process grants", () => {
+    const elevated = "system.process.start.elevated";
+    expect(() => validatePluginInitPayload({ capabilities: [...grants, elevated] })).not.toThrow();
+    const report = runCapabilityPreflight({ declared: [elevated], granted: [elevated] });
+    expect(report.missing[0].missingPrerequisites).toEqual(["system.process.exec", "system.process.start"]);
+});
+
+test("forwards the plugin explanation as elevation metadata", async () => {
+    const request = vi.fn(async () => ({ ok: false, code: "CANCELLED" }));
+    PluginRegistry.configureCapabilities({ granted: [...grants, "system.process.start.elevated"] });
+    PluginRegistry.configureScopedProcesses({ request });
+    const elevationMessage = "Create the VPN interface.";
+    const response = await requestScopedProcessStart("demo", payload, { elevated: true, elevationMessage });
+    expect(request).toHaveBeenCalledWith("process.start", expect.objectContaining({ payload, elevated: true, elevationMessage }));
+    expect(response.code).toBe("CANCELLED");
+});
+
+test.each([
+    { elevationMessage: "Needs approval" }, { elevated: false, elevationMessage: "Needs approval" },
+    { elevated: true, elevationMessage: "  " }, { elevated: true, elevationMessage: "a".repeat(241) },
+    { elevated: true, elevationMessage: "two\nlines" }, { elevated: true, elevationMessage: "\u202econtrol" },
+])("rejects invalid elevation explanations before transport", async options => {
+    const request = vi.fn();
+    PluginRegistry.configureScopedProcesses({ request });
+    expect(await requestScopedProcessStart("demo", payload, options)).toMatchObject({ ok: false, code: "INVALID_REQUEST" });
+    expect(request).not.toHaveBeenCalled();
+});

@@ -15,6 +15,24 @@ Use `requestScopedProcessStart(scopeId, payload, options?)` for a foreground chi
 that must stay alive while the plugin observes output. This backend-only API uses
 the private worker bridge, not the iframe privileged-action union.
 
+On hosts that support native elevation, pass `{ elevated: true }` and grant
+`system.process.start.elevated` in addition to the ordinary Start grants.
+Use `elevationMessage` to explain why this launch needs administrator access.
+
+```ts
+await requestScopedProcessStart(scopeId, payload, {
+    elevated: true,
+    elevationMessage: "Create the network interface for this VPN connection.",
+});
+```
+
+The message is optional, single-line plain text (1–240 UTF-16 code units).
+Core must identify it as the plugin’s explanation and display it during
+authorization. Where the system prompt has fixed text, including Windows UAC,
+Core shows the explanation immediately before the native prompt. Cancellation
+returns `CANCELLED`, OS denial returns `ACCESS_DENIED`, and a missing plugin
+grant returns `CAPABILITY_DENIED`.
+
 - Require `system.process.start`, `system.process.exec` and
   `system.process.scope.<scopeId>`. Existing process bundles do not add Start.
 - Payload fields are `command`, `args`, `cwd`, `env`, `timeoutMs`, `input` and

@@ -6,7 +6,13 @@ import { createProcessExecActionRequest } from "./privilegedActions";
 import { ScopedProcessQueue, ProcessPacket } from "./scopedProcessQueue";
 
 export type ScopedProcessStartPayload = Omit<ProcessExecActionPayloadInput, "dryRun" | "encoding">;
-export type ScopedProcessStartOptions = { output?: boolean; correlationId?: string };
+export type ScopedProcessStartOptions = {
+    output?: boolean;
+    elevated?: boolean;
+    /** Plugin-provided explanation shown during elevated approval. Single line, up to 240 UTF-16 code units. */
+    elevationMessage?: string;
+    correlationId?: string;
+};
 export type ScopedProcessTerminal = {
     sessionId: string; reason: "exited" | "stopped" | "unloaded" | "timeout";
     exitCode: number | null; signal: string | null;
@@ -34,7 +40,7 @@ export type ScopedProcessesConfiguration = {
 const codes = new Set(["INVALID_REQUEST", "CAPABILITY_DENIED", "CANCELLED", "SCOPE_DENIED",
     "SCOPE_VIOLATION", "PROCESS_SPAWN_ENOENT", "PROCESS_SPAWN_PERMISSION_DENIED",
     "PROCESS_SPAWN_FAILED", "PROCESS_STOP_FAILED", "SESSION_NOT_FOUND", "SESSION_LIMIT",
-    "HOST_UNSUPPORTED", "UNAVAILABLE", "BACKPRESSURE", "TIMEOUT"]);
+    "ACCESS_DENIED", "HOST_UNSUPPORTED", "UNAVAILABLE", "BACKPRESSURE", "TIMEOUT"]);
 export class ScopedProcessError extends Error {
     readonly code: string;
     constructor(code: string) {
@@ -242,7 +248,11 @@ async function startScopedProcess(
     if (closing) return failure("UNAVAILABLE", correlationId);
     try {
         if (typeof document !== "undefined" || !record(payload) || !record(options)
-            || Object.keys(options).some(key => !["output", "correlationId"].includes(key))
+            || Object.keys(options).some(key => !["output", "elevated", "elevationMessage", "correlationId"].includes(key))
+            || options.elevated !== undefined && typeof options.elevated !== "boolean"
+            || options.elevationMessage !== undefined && (options.elevated !== true
+                || typeof options.elevationMessage !== "string" || !options.elevationMessage.trim()
+                || options.elevationMessage.length > 240 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(options.elevationMessage))
             || options.output !== undefined && typeof options.output !== "boolean"
             || options.correlationId !== undefined && !validId(options.correlationId)
             || Object.keys(payload).some(key => !["command", "args", "cwd", "env", "timeoutMs", "input", "reason"].includes(key))) {
@@ -250,11 +260,16 @@ async function startScopedProcess(
         }
         createProcessExecActionRequest({ action: "system.process.exec", payload: { ...payload, scope: scopeId } });
         try {
+            if (options.elevated) requireCapability("system.process.start.elevated", "start elevated scoped processes");
             requireCapability("system.process.start", "start scoped processes");
             requireCapability("system.process.exec", "start scoped processes");
             requireCapability(`system.process.scope.${scopeId}`, "start scoped processes");
         } catch { return failure("CAPABILITY_DENIED", correlationId); }
-        const response = await request(adapter, "process.start", { scopeId, payload, output: options.output === true, correlationId });
+        const response = await request(adapter, "process.start", {
+            scopeId, payload, output: options.output === true, correlationId,
+            ...(options.elevated === true ? { elevated: true } : {}),
+            ...(options.elevationMessage !== undefined ? { elevationMessage: options.elevationMessage.trim() } : {}),
+        });
         if (configuration !== adapter || closing) {
             if (record(response) && response.ok === true && validId(response.result?.sessionId)) {
                 launch.stopped = stopSession(adapter, response.result.sessionId);
