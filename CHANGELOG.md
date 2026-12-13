@@ -14,6 +14,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.10.0...fdo-sdk-v1.11.0) (2026-12-13)
+
+
+### Features
+
+* add explicit elevation options for scoped process sessions ([#90](https://github.com/anikitenko/fdo-sdk/issues/90)) ([f0058fd](https://github.com/anikitenko/fdo-sdk/commit/f0058fdf833ce6feb2f78054b7ab6d96d4b9e2ff))
+
 ## [1.10.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.9.2...fdo-sdk-v1.10.0) (2026-12-12)
 
 
