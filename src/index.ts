@@ -10,6 +10,11 @@ import type { RenderOnLoadOutput } from "./types";
 import { createNoopRenderOnLoadSource, resolveRenderOnLoadSource } from "./utils/renderOnLoad";
 import { SDK_API_VERSION } from "./version";
 
+export { listAIAssistants, startAIOperation, AIOperationError } from "./utils/aiOperations";
+export type {
+    AIAssistant, AIAccess, AIStartOptions, AIOperation, AIStatus, AIFailureCode,
+    AIHostRequest, AIHostResponse, AIOperationsConfiguration,
+} from "./utils/aiOperations";
 export { SecretStore, SSHClient, HostServiceError } from "./utils/hostServices";
 export {
     requestScopedProcessStart, requestScopedProcessStop, ScopedProcessError,
