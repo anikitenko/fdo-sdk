@@ -20,7 +20,7 @@ const audit: CapabilityAudit = {
 };
 const STORAGE_BACKEND_CAPABILITY_PREFIX = "storage.";
 const AI_CAPABILITY_PREFIX = "system.ai.";
-const AI_OPERATIONS = ["assistants.list", "request", "browser.inspect", "browser.interact", "browser.launch"] as const;
+const AI_OPERATIONS = ["assistants.list", "request", "browser.inspect", "browser.interact", "browser.launch", "desktop"] as const;
 type AIOperationName = typeof AI_OPERATIONS[number];
 const NETWORK_CAPABILITY_PREFIX = "system.network.";
 const NETWORK_TRANSPORTS = new Set(["https", "http", "websocket", "tcp", "udp", "dns"]);
@@ -101,7 +101,10 @@ function getCapabilityPrerequisites(capability: string): string[] {
         prerequisites.add("system.ai");
     }
 
-    if (capability === "system.ai.browser.interact" || capability === "system.ai.browser.launch") {
+    if (capability === "system.ai.desktop") {
+        prerequisites.add("system.ai.assistants.list");
+        prerequisites.add("system.ai.request");
+    } else if (capability === "system.ai.browser.interact" || capability === "system.ai.browser.launch") {
         prerequisites.add("system.ai.browser.inspect");
         prerequisites.add("system.ai.request");
     } else if (capability === "system.ai.browser.inspect") {
@@ -380,6 +383,14 @@ export function describeCapability(capability: PluginCapability | string): Capab
             label: "AI Assistants List",
             description: "Allows the plugin to discover host-configured AI assistants for user selection/routing.",
             category: "ai",
+        };
+    }
+
+    if (capability === "system.ai.desktop") {
+        return {
+            capability, category: "ai",
+            label: "Control desktop apps",
+            description: "Ask an assistant to inspect and control desktop apps through an assigned MCP server. Desktop contents may include other apps. Each request and input action requires approval.",
         };
     }
 
