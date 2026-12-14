@@ -575,6 +575,7 @@ export type SdkFeatureFlags = {
     editorSupportBundle: boolean;
     sharedPluginLogicRequests?: boolean;
     sharedPluginLogicContracts?: boolean;
+    aiDesktopSessions?: boolean;
 };
 
 export type SdkHandshake = {

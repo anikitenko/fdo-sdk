@@ -72,7 +72,7 @@
     "dist/**/*.html"
   ],
   "scripts": {
-    "prepare": "husky && node scripts/prepare-git.cjs",
+    "prepare": "husky",
     "build": "npm run build:bundle && npm run build:types && npm run build:esm && npm run build:ui && npm run build:ui-contract",
     "build:bundle": "webpack --config webpack.config.cjs",
     "build:types": "tsc --project tsconfig.build.json",

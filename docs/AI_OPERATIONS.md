@@ -83,7 +83,7 @@ Repeat on supported macOS, Windows and Linux hosts for each engine. These checks
 
 ## Desktop sessions
 
-Use the [backend example](../examples/ai-desktop-session.ts) with a host that implements the desktop actions on the AI operations bridge. Declare `createAICapabilityBundle(["desktop"])`. Browser grants do not confer desktop access.
+Use the [backend example](../examples/ai-desktop-session.ts) with a host advertising the optional `aiDesktopSessions` feature (API 1.2, capability schema 1.1). Declare `createAICapabilityBundle(["desktop"])`. Browser grants do not confer desktop access.
 
 1. Call `listAIDesktopChoices()` and let the user select an assistant, assigned server and application. Pass only `assistantId`, `serverId` and `target` to `openAIDesktopSession()`. Keep one handle per conversation. Listing and opening do not start the server.
 2. Call `session.send(prompt)` for each user request. A prompt can contain up to 1,200 characters. For example, send “Open Terminal”, wait for completion, then send “Run ls” on the same handle. The optional second argument requests screenshots for that turn only. Images can include the entire display. Desktop text may include private fields from other applications.

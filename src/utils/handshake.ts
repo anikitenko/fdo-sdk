@@ -9,7 +9,7 @@ import {
 import { SDK_API_VERSION, SDK_PACKAGE_VERSION } from "../version";
 
 const SDK_HANDSHAKE_CONTRACT_VERSION = "1.0.0";
-const SDK_CAPABILITY_SCHEMA_VERSION = "1.0.0";
+const SDK_CAPABILITY_SCHEMA_VERSION = "1.1.0";
 
 const SDK_FEATURE_FLAGS: SdkFeatureFlags = Object.freeze({
     diagnosticsHandler: true,
@@ -21,6 +21,7 @@ const SDK_FEATURE_FLAGS: SdkFeatureFlags = Object.freeze({
     editorSupportBundle: true,
     sharedPluginLogicRequests: true,
     sharedPluginLogicContracts: true,
+    aiDesktopSessions: true,
 });
 
 export function getSdkFeatureFlags(): SdkFeatureFlags {
