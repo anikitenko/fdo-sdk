@@ -14,6 +14,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.13.0...fdo-sdk-v1.14.0) (2026-12-14)
+
+
+### Features
+
+* add isolated Firefox and WebKit sessions for AI operations ([#96](https://github.com/anikitenko/fdo-sdk/issues/96)) ([023f014](https://github.com/anikitenko/fdo-sdk/commit/023f0141a7700f362c97f090f1c4f6d0bfb96d05))
+
 ## [1.13.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.12.0...fdo-sdk-v1.13.0) (2026-12-13)
 
 
