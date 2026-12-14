@@ -9,6 +9,7 @@ Use [the typed example](../examples/ai-assistant-operation.ts) in the plugin bac
 | List configured assistants | `system.ai.assistants.list` |
 | Generate text without tools | `system.ai.request` |
 | Request analysis of a selected tab | `system.ai.request`, `system.ai.browser.inspect` |
+| Request a temporary Firefox or WebKit session | All inspection grants plus `system.ai.browser.launch` |
 | Request an interaction | All inspection grants plus `system.ai.browser.interact` |
 
 Use `createAICapabilityBundle(["assistants.list", "browser.inspect"])` to include prerequisites. A grant allows a plugin to ask. Core must still obtain user consent for a tab and require separate approval for each interaction.
@@ -19,6 +20,16 @@ Use `createAICapabilityBundle(["assistants.list", "browser.inspect"])` to includ
 4. Render completed text as untrusted data. Never auto-execute generated code, insert it as markup, or persist page snapshots. Ask the developer to review generated code and its permissions.
 
 Handle `AIOperationError.code` for control failures and `status.code` for failed operations. Refresh the picker on `ASSISTANT_STALE`. Ask the developer to check assigned tools on `MCP_UNAVAILABLE`. Discard `STALE_STATUS` replies. Never retry a start automatically. A lost acknowledgement can coincide with a real action. The SDK attempts cancellation using the original operation ID.
+
+## Launch an isolated browser
+
+The [isolated browser example](../examples/ai-isolated-browser.ts) uses a separate launch grant. Existing browser grants do not allow launch. The default is read-only. Add `browser.interact` only if the developer also needs to approve individual actions.
+
+1. Call `listAIBrowserEngines(assistantId, access)` after the developer selects an assistant. Show Firefox and WebKit separately from existing shared tabs. WebKit here is a Playwright engine with its own temporary data. It cannot attach to a personal Safari session.
+2. On explicit selection call `launchAIBrowserSession({ assistantId, engine, access })`. Core asks the developer to enter and approve the page. Plugins cannot pass URLs, executable paths, profiles, extension settings, tokens or consent. Keep the handle in the backend.
+3. Poll `session.status()` with backoff. Show the origin when ready. Stop polling on `failed` or `closed`. Ignore `STALE_STATUS`. Never switch engines or fall back to an existing tab. On control failure, disconnect before requesting a new launch.
+4. On Generate, call `session.start(prompt)` only after observing `ready`. Poll and cancel the returned operation as above. A completed or cancelled request leaves the session available for follow-ups. Keep generated userscripts inert. Testing a script requires a separate user action outside this API.
+5. Call `session.disconnect()` on explicit disconnect, disposal or selection change. It also cancels pending approval or launch. Retry disconnect if the receipt is lost. The local handle immediately stops accepting work.
 
 ## Core adapter contract
 
@@ -41,3 +52,30 @@ Active phases are `queued`, `awaiting-approval`, `awaiting-tab`, `inspecting`, `
 - Require explicit consent identifying the plugin, assistant, browser operation and information shared. Pin access to the selected tab and stop on an unexpected target change. Treat all page content as untrusted input. Minimize shared data and exclude credentials and session material.
 - Enforce a read-only tool allowlist with validated arguments. For Playwright snapshots reject file output and unrestricted evaluation. Block navigation, other tabs, resources, storage, shell and filesystem access. For interaction mode require a host-owned confirmation of each proposed action and its target. A plugin cannot approve actions.
 - Build progress from verified tool events. Neither model output nor a configured server proves inspection. Host enforcement and live browser support require a compatible Core release.
+
+### Isolated browser adapter
+
+Use the same authenticated adapter and control deadlines. An older adapter must reject unknown actions. Never route a session request to an ordinary tab picker or a text request.
+
+| Request | Host behavior and successful reply with `ok: true` |
+| --- | --- |
+| `browser.list` | Echo `assistantId` and `access`. Return `engines` with exactly one entry per engine. Probe without launching, installing, accessing a profile or requiring an extension. |
+| `browser.launch` | Reserve the SDK-generated `browserSessionId` for this worker. Echo that ID, `assistantId`, `engine` and `access` immediately. Reject duplicate IDs. Collect consent asynchronously. |
+| `browser.status` | Verify ownership by ID. Echo the four launch fields, a nonnegative increasing `revision` and phase. Repeated revisions must be identical. |
+| `browser.start` | Accept only for a live, approved session with matching worker, assistant and access. Echo `browserSessionId` with the usual operation identity on start and every operation status. Use ordinary `status` and `cancel` by operation ID. Never return `awaiting-tab` for this operation. |
+| `browser.disconnect` | Cancel pending consent and operations, release tools and close the isolated browser. Echo the session ID. Support repeated requests by the owner even after revocation. Ensure a late launch cannot recreate the session. |
+
+The per-engine status is `available`, `not-installed`, `missing-dependencies`, `unsupported-platform`, `assistant-unsupported` or `disabled`. Core owns OS-specific guidance. Keep local paths, environment values and raw diagnostics out of replies.
+
+- Move from `awaiting-approval` through `launching` to `ready` with a canonical HTTP(S) `origin` only. Polling can skip intermediate phases. Use `failed` with a stable code for denial or failure, and `closed` for closure. Never return the full target URL.
+- Identify the plugin, assistant, engine, access mode and destination in host UI. Allow only the developer-approved initial HTTP(S) navigation. Reject embedded credentials. Create a fresh temporary context with no personal data or extension configuration. Enforce the selected page and approved origin through redirects, navigation and every tool call. Stop on origin change, unexpected page replacement or closure. Keep the read-only restrictions and per-action approvals above.
+- On denial, launch failure, revocation, disconnect, plugin close or worker loss, invalidate the session, cancel outstanding work and remove temporary data even if the SDK cannot send a disconnect. Never pass profile paths, Playwright handles, cookies or extension tokens across the bridge.
+
+### Core integration checks
+
+Repeat on supported macOS, Windows and Linux hosts for each engine. These checks require Core support beyond the SDK adapter tests.
+
+- Verify availability and setup guidance with an absent binary, missing dependencies and a working installation. Launch with the extension disabled. Confirm that no alternative browser opens on failure.
+- Use a disposable page. Check rejection before launch, approval, same-origin navigation, cross-origin redirects and closure. Verify a second session cannot see the first session’s storage.
+- Confirm read-only inspection, approval of each individual interaction, cancellation during launch and generation, and inert draft output.
+- Disconnect, revoke access and close the plugin at different stages. Confirm the browser exits, temporary data is removed and no late result reaches the plugin. Confirm existing shared tabs remain untouched.

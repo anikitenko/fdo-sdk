@@ -1,3 +1,4 @@
+import type { BrowserHostRequest, BrowserHostResponse } from "./aiBrowserSessions";
 import { randomUUID } from "node:crypto";
 import { createAICapabilityBundle, requireCapability } from "./capabilities";
 
@@ -24,6 +25,8 @@ const failureCodes = [
     "INVALID_REQUEST", "INVALID_RESPONSE", "HOST_UNSUPPORTED", "HOST_UNAVAILABLE",
     "ACCESS_DENIED", "ASSISTANT_STALE", "PROVIDER_UNAVAILABLE", "MCP_UNAVAILABLE",
     "APPROVAL_DENIED", "TAB_CLOSED", "INSPECTION_FAILED", "OPERATION_NOT_FOUND",
+    "BROWSER_UNAVAILABLE", "BROWSER_LAUNCH_FAILED", "BROWSER_CLOSED", "BROWSER_NOT_READY",
+    "NAVIGATION_FAILED", "ORIGIN_CHANGED",
     "TIMEOUT", "CANCELLED", "RATE_LIMITED", "PROVIDER_FAILED", "STALE_STATUS",
 ] as const;
 export type AIFailureCode = typeof failureCodes[number];
@@ -35,7 +38,7 @@ export class AIOperationError extends Error {
     }
 }
 
-type Identity = { operationId: string; assistantId: string; access: AIAccess };
+type Identity = { operationId: string; assistantId: string; access: AIAccess; browserSessionId?: string };
 const activePhases = ["queued", "awaiting-approval", "awaiting-tab", "inspecting", "generating", "cancelling"] as const;
 export type AIStatus = Identity & { revision: number; snapshots: number } & (
     | { phase: typeof activePhases[number] | "cancelled" }
@@ -49,13 +52,20 @@ export type AIOperation = Readonly<Identity> & {
     cancel(): Promise<void>;
 };
 
+type StartRequest = { assistantId: string; prompt: string } & (
+    | { action: "start"; access: AIAccess }
+    | { action: "browser.start"; access: "inspect" | "interact"; browserSessionId: string }
+);
+
 export type AIHostRequest =
+    | BrowserHostRequest
     | { action: "list" }
-    | ({ action: "start"; prompt: string } & Identity)
+    | (StartRequest & { operationId: string })
     | { action: "status" | "cancel"; operationId: string };
 
 /** Responses constructed by the host. The SDK validates them after crossing the bridge. */
 export type AIHostResponse =
+    | BrowserHostResponse
     | { ok: false; code: AIFailureCode }
     | { ok: true; assistants: AIAssistant[] }
     | ({ ok: true } & Identity)
@@ -70,6 +80,11 @@ export interface AIOperationsConfiguration {
 let host: { request: AIOperationsConfiguration["requestV1"]; lifetime: AbortController } | undefined;
 type Host = NonNullable<typeof host>;
 
+export function getAIHost(): Host {
+    if (!host) fail("HOST_UNSUPPORTED");
+    return host;
+}
+
 export function configureAIOperations(value: AIOperationsConfiguration | null): void {
     if (value !== null && typeof value?.requestV1 !== "function") fail("INVALID_REQUEST");
     const previous = host;
@@ -77,15 +92,15 @@ export function configureAIOperations(value: AIOperationsConfiguration | null): 
     previous?.lifetime.abort();
 }
 
-function fail(code: AIFailureCode): never {
+export function fail(code: AIFailureCode): never {
     throw new AIOperationError(code);
 }
 
-function record(value: unknown): value is Record<string, unknown> {
+export function record(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function identifier(value: unknown): value is string {
+export function identifier(value: unknown): value is string {
     return typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value);
 }
 
@@ -97,25 +112,25 @@ function label(value: unknown): value is string {
     return typeof value === "string" && value.length <= 256 && !!value.trim() && !/[\x00-\x1f\x7f]/.test(value);
 }
 
-function count(value: unknown): value is number {
+export function count(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function failureCode(value: unknown): AIFailureCode {
+export function failureCode(value: unknown): AIFailureCode {
     return failureCodes.find(code => code === value) ?? "INVALID_RESPONSE";
 }
 
-function authorize(mode: AIAccess | "list"): void {
+export function authorize(mode: AIAccess | "list", launch = false): void {
     const operation = mode === "list" ? "assistants.list" : mode === "text" ? "request" : `browser.${mode}` as const;
     try {
-        for (const grant of createAICapabilityBundle([operation])) requireCapability(grant, "use the selected AI operation");
+        for (const grant of createAICapabilityBundle(launch ? [operation, "browser.launch"] : [operation])) requireCapability(grant, "use the selected AI operation");
     } catch {
         fail("ACCESS_DENIED");
     }
 }
 
 // Only control messages have a short deadline. Generation and consent happen in Core.
-async function call(endpoint: Host, request: AIHostRequest, mode?: AIAccess | "list") {
+export async function call(endpoint: Host, request: AIHostRequest, check?: () => void) {
     if (host !== endpoint) fail("HOST_UNAVAILABLE");
     const lifetime = endpoint.lifetime.signal;
     const controller = new AbortController();
@@ -135,7 +150,7 @@ async function call(endpoint: Host, request: AIHostRequest, mode?: AIAccess | "l
         lifetime.removeEventListener("abort", abort);
     }
     if (host !== endpoint) fail("HOST_UNAVAILABLE");
-    if (mode) authorize(mode);
+    check?.();
     if (!record(response)) fail("INVALID_RESPONSE");
     if (response.ok === false) fail(failureCode(response.code));
     if (response.ok !== true) fail("INVALID_RESPONSE");
@@ -143,9 +158,9 @@ async function call(endpoint: Host, request: AIHostRequest, mode?: AIAccess | "l
 }
 
 export async function listAIAssistants(): Promise<AIAssistant[]> {
-    if (!host) fail("HOST_UNSUPPORTED");
+    const endpoint = getAIHost();
     authorize("list");
-    const { assistants } = await call(host, { action: "list" }, "list");
+    const { assistants } = await call(endpoint, { action: "list" }, () => authorize("list"));
     if (!Array.isArray(assistants) || assistants.length > 100) fail("INVALID_RESPONSE");
     const seen = new Set<string>();
     return Array.from(assistants, item => {
@@ -165,6 +180,8 @@ export async function listAIAssistants(): Promise<AIAssistant[]> {
 function statusOf(response: Record<string, unknown>, identity: Identity): AIStatus {
     const { operationId, assistantId, access, revision, snapshots, phase, text } = response;
     if (operationId !== identity.operationId || assistantId !== identity.assistantId || access !== identity.access
+        || response.browserSessionId !== identity.browserSessionId
+        || (identity.browserSessionId && phase === "awaiting-tab")
         || !count(revision) || !count(snapshots)
         || (access === "text" && (snapshots !== 0 || phase === "inspecting" || phase === "awaiting-tab"))) {
         fail("INVALID_RESPONSE");
@@ -186,18 +203,30 @@ function isTerminal(status: AIStatus): boolean {
     return status.phase === "completed" || status.phase === "cancelled" || status.phase === "failed";
 }
 
+export function validatePrompt(prompt: unknown): asserts prompt is string {
+    if (typeof prompt !== "string" || prompt.length > 131072 || !prompt.trim()) fail("INVALID_REQUEST");
+}
+
 export async function startAIOperation(options: AIStartOptions): Promise<AIOperation> {
     if (!record(options) || Object.keys(options).some(key => !["assistantId", "prompt", "access"].includes(key))) {
         fail("INVALID_REQUEST");
     }
     const { assistantId, prompt, access: mode = "text" } = options;
-    if (!identifier(assistantId) || !access(mode) || typeof prompt !== "string" || prompt.length > 131072 || !prompt.trim()) {
-        fail("INVALID_REQUEST");
-    }
-    const endpoint = host;
-    if (!endpoint) fail("HOST_UNSUPPORTED");
+    if (!identifier(assistantId) || !access(mode)) fail("INVALID_REQUEST");
+    validatePrompt(prompt);
+    return startOperation(getAIHost(), { action: "start", assistantId, access: mode, prompt }, () => authorize(mode));
+}
+
+// Internal entry point shared by ordinary requests and session-bound requests.
+export async function startOperation(
+    endpoint: Host,
+    request: StartRequest,
+    check: () => void,
+): Promise<AIOperation> {
+    const { assistantId, access: mode } = request;
     const operationId = randomUUID();
-    const identity = { operationId, assistantId, access: mode };
+    const identity: Identity = { operationId, assistantId, access: mode };
+    if (request.action === "browser.start") identity.browserSessionId = request.browserSessionId;
     let cancellation: Promise<void> | undefined;
     const cancel = () => {
         // Cancellation cannot disclose output and remains available after a grant is removed.
@@ -207,10 +236,11 @@ export async function startAIOperation(options: AIStartOptions): Promise<AIOpera
         return cancellation;
     };
 
-    authorize(mode);
+    check();
     try {
-        const reply = await call(endpoint, { action: "start", ...identity, prompt }, mode);
-        if (reply.operationId !== operationId || reply.assistantId !== assistantId || reply.access !== mode) {
+        const reply = await call(endpoint, { ...request, operationId }, check);
+        if (reply.operationId !== operationId || reply.assistantId !== assistantId || reply.access !== mode
+            || reply.browserSessionId !== identity.browserSessionId) {
             fail("INVALID_RESPONSE");
         }
     } catch (error) {
@@ -221,9 +251,9 @@ export async function startAIOperation(options: AIStartOptions): Promise<AIOpera
     let latest: AIStatus | undefined;
     const status = async (): Promise<AIStatus> => {
         if (host !== endpoint) fail("HOST_UNAVAILABLE");
-        authorize(mode);
+        check();
         if (latest && isTerminal(latest)) return latest;
-        const result = statusOf(await call(endpoint, { action: "status", operationId }, mode), identity);
+        const result = statusOf(await call(endpoint, { action: "status", operationId }, check), identity);
         if (latest) {
             if (result.revision < latest.revision) fail("STALE_STATUS");
             if (result.revision === latest.revision || isTerminal(latest)) return latest;

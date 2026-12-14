@@ -178,7 +178,8 @@ Core capabilities:
 - `system.process.session.elevated` - request reuse of approval within one fixed operation, subject to host and user consent
 
 For assistant selection, optional browser permissions, progress and cancellation, see
-[AI operations](docs/AI_OPERATIONS.md) and the [backend example](examples/ai-assistant-operation.ts).
+[AI operations](docs/AI_OPERATIONS.md), the [shared tab example](examples/ai-assistant-operation.ts)
+and the [isolated Firefox and WebKit example](examples/ai-isolated-browser.ts).
 
 For command lifetimes, readiness, rollback and safe recovery, see
 [scoped process operations](docs/SCOPED_PROCESS_OPERATIONS.md) and the
