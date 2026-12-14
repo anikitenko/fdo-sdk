@@ -139,6 +139,7 @@ export type AICapability =
     | "system.ai"
     | "system.ai.assistants.list"
     | "system.ai.request"
+    | "system.ai.browser.launch"
     | "system.ai.browser.inspect"
     | "system.ai.browser.interact";
 export type PluginCapability =
