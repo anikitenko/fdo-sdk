@@ -139,6 +139,7 @@ export type AICapability =
     | "system.ai"
     | "system.ai.assistants.list"
     | "system.ai.request"
+    | "system.ai.desktop"
     | "system.ai.browser.launch"
     | "system.ai.browser.inspect"
     | "system.ai.browser.interact";
@@ -574,6 +575,7 @@ export type SdkFeatureFlags = {
     editorSupportBundle: boolean;
     sharedPluginLogicRequests?: boolean;
     sharedPluginLogicContracts?: boolean;
+    aiDesktopSessions?: boolean;
 };
 
 export type SdkHandshake = {

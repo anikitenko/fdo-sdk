@@ -11,7 +11,7 @@ describe("sdk handshake helpers", () => {
         const handshake = getSdkHandshake();
 
         expect(handshake.contractVersion).toBe("1.0.0");
-        expect(handshake.capabilitySchemaVersion).toBe("1.0.0");
+        expect(handshake.capabilitySchemaVersion).toBe("1.1.0");
         expect(handshake.apiVersion).toBe(FDO_SDK.API_VERSION);
         expect(typeof handshake.sdkVersion).toBe("string");
         expect(handshake.sdkVersion.length).toBeGreaterThan(0);
@@ -29,6 +29,7 @@ describe("sdk handshake helpers", () => {
             editorSupportBundle: true,
             sharedPluginLogicRequests: true,
             sharedPluginLogicContracts: true,
+            aiDesktopSessions: true,
         });
 
         flags.pluginDoctorReport = false;

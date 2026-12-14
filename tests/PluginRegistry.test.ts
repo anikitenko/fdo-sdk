@@ -435,7 +435,7 @@ describe("PluginRegistry", () => {
         expect(diagnostics.metadata?.name).toBe(plugin.metadata.name);
         expect(diagnostics.handshake.apiVersion).toBe(FDO_SDK.API_VERSION);
         expect(diagnostics.handshake.featureFlags.pluginDoctorReport).toBe(true);
-        expect(diagnostics.handshake.capabilitySchemaVersion).toBe("1.0.0");
+        expect(diagnostics.handshake.capabilitySchemaVersion).toBe("1.1.0");
         expect(diagnostics.health.status).toBe("healthy");
         expect(diagnostics.health.initCount).toBe(1);
         expect(diagnostics.health.renderCount).toBe(1);
@@ -482,7 +482,7 @@ describe("PluginRegistry", () => {
 
     test("should reject incompatible host API major versions", () => {
         expect(() => PluginRegistry.assertHostApiCompatibility("2.0.0")).toThrow(
-            'Incompatible plugin API major version. Host requested "2.0.0", plugin SDK provides "1.1.0".'
+            'Incompatible plugin API major version. Host requested "2.0.0", plugin SDK provides "1.2.0".'
         );
     });
 

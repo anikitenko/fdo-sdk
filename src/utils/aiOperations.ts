@@ -1,3 +1,4 @@
+import type { DesktopHostRequest, DesktopHostResponse } from "./aiDesktopSessions";
 import type { BrowserHostRequest, BrowserHostResponse } from "./aiBrowserSessions";
 import { randomUUID } from "node:crypto";
 import { createAICapabilityBundle, requireCapability } from "./capabilities";
@@ -26,6 +27,7 @@ const failureCodes = [
     "ACCESS_DENIED", "ASSISTANT_STALE", "PROVIDER_UNAVAILABLE", "MCP_UNAVAILABLE",
     "APPROVAL_DENIED", "TAB_CLOSED", "INSPECTION_FAILED", "OPERATION_NOT_FOUND",
     "BROWSER_UNAVAILABLE", "BROWSER_LAUNCH_FAILED", "BROWSER_CLOSED", "BROWSER_NOT_READY",
+    "SESSION_CLOSED", "SESSION_LIMIT", "TARGET_CHANGED",
     "NAVIGATION_FAILED", "ORIGIN_CHANGED",
     "TIMEOUT", "CANCELLED", "RATE_LIMITED", "PROVIDER_FAILED", "STALE_STATUS",
 ] as const;
@@ -58,6 +60,7 @@ type StartRequest = { assistantId: string; prompt: string } & (
 );
 
 export type AIHostRequest =
+    | DesktopHostRequest
     | BrowserHostRequest
     | { action: "list" }
     | (StartRequest & { operationId: string })
@@ -65,6 +68,7 @@ export type AIHostRequest =
 
 /** Responses constructed by the host. The SDK validates them after crossing the bridge. */
 export type AIHostResponse =
+    | DesktopHostResponse
     | BrowserHostResponse
     | { ok: false; code: AIFailureCode }
     | { ok: true; assistants: AIAssistant[] }
@@ -108,7 +112,7 @@ function access(value: unknown): value is AIAccess {
     return value === "text" || value === "inspect" || value === "interact";
 }
 
-function label(value: unknown): value is string {
+export function label(value: unknown): value is string {
     return typeof value === "string" && value.length <= 256 && !!value.trim() && !/[\x00-\x1f\x7f]/.test(value);
 }
 
@@ -120,8 +124,8 @@ export function failureCode(value: unknown): AIFailureCode {
     return failureCodes.find(code => code === value) ?? "INVALID_RESPONSE";
 }
 
-export function authorize(mode: AIAccess | "list", launch = false): void {
-    const operation = mode === "list" ? "assistants.list" : mode === "text" ? "request" : `browser.${mode}` as const;
+export function authorize(mode: AIAccess | "list" | "desktop", launch = false): void {
+    const operation = mode === "desktop" ? "desktop" : mode === "list" ? "assistants.list" : mode === "text" ? "request" : `browser.${mode}` as const;
     try {
         for (const grant of createAICapabilityBundle(launch ? [operation, "browser.launch"] : [operation])) requireCapability(grant, "use the selected AI operation");
     } catch {

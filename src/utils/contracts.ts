@@ -33,6 +33,7 @@ const KNOWN_PLUGIN_CAPABILITIES = new Set<PluginCapability>([
     "system.ai",
     "system.ai.assistants.list",
     "system.ai.request",
+    "system.ai.desktop",
     "system.ai.browser.launch",
     "system.ai.browser.inspect",
     "system.ai.browser.interact",

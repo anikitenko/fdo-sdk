@@ -10,6 +10,7 @@ Use [the typed example](../examples/ai-assistant-operation.ts) in the plugin bac
 | Generate text without tools | `system.ai.request` |
 | Request analysis of a selected tab | `system.ai.request`, `system.ai.browser.inspect` |
 | Request a temporary Firefox or WebKit session | All inspection grants plus `system.ai.browser.launch` |
+| Request an application session | `system.ai.assistants.list`, `system.ai.request`, `system.ai.desktop` |
 | Request an interaction | All inspection grants plus `system.ai.browser.interact` |
 
 Use `createAICapabilityBundle(["assistants.list", "browser.inspect"])` to include prerequisites. A grant allows a plugin to ask. Core must still obtain user consent for a tab and require separate approval for each interaction.
@@ -79,3 +80,14 @@ Repeat on supported macOS, Windows and Linux hosts for each engine. These checks
 - Use a disposable page. Check rejection before launch, approval, same-origin navigation, cross-origin redirects and closure. Verify a second session cannot see the first session’s storage.
 - Confirm read-only inspection, approval of each individual interaction, cancellation during launch and generation, and inert draft output.
 - Disconnect, revoke access and close the plugin at different stages. Confirm the browser exits, temporary data is removed and no late result reaches the plugin. Confirm existing shared tabs remain untouched.
+
+## Desktop sessions
+
+Use the [backend example](../examples/ai-desktop-session.ts) with a host advertising the optional `aiDesktopSessions` feature (API 1.2, capability schema 1.1). Declare `createAICapabilityBundle(["desktop"])`. Browser grants do not confer desktop access.
+
+1. Call `listAIDesktopChoices()` and let the user select an assistant, assigned server and application. Pass only `assistantId`, `serverId` and `target` to `openAIDesktopSession()`. Keep one handle per conversation. Listing and opening do not start the server.
+2. Call `session.send(prompt)` for each user request. A prompt can contain up to 1,200 characters. For example, send “Open Terminal”, wait for completion, then send “Run ls” on the same handle. The optional second argument requests screenshots for that turn only. Images can include the entire display. Desktop text may include private fields from other applications.
+3. Poll `session.status()` until `completed`, `cancelled` or `failed`. Use `steps` and `endedAt` for progress, `answer` on completion and `code` on failure. Render replies as text. A rejected request throws `AIOperationError`. Check status after an uncertain send. Never automatically repeat input.
+4. Offer `session.cancel()` during a turn. Call `session.close()` on removal and plugin disposal. Closing disconnects the session's server. Cancellation cannot undo an action.
+
+Core must scope session IDs to the authenticated worker, recheck declarations and grants, and verify the assignment and target. It owns approval for every turn and input action. The MCP connection may stay open between approved turns. Plugins never supply a command line, credentials or direct tool calls to this API.

@@ -10,6 +10,10 @@ import type { RenderOnLoadOutput } from "./types";
 import { createNoopRenderOnLoadSource, resolveRenderOnLoadSource } from "./utils/renderOnLoad";
 import { SDK_API_VERSION } from "./version";
 
+export { listAIDesktopChoices, openAIDesktopSession } from "./utils/aiDesktopSessions";
+export type {
+    AIDesktopChoice, AIDesktopOptions, AIDesktopSession, AIDesktopStatus, AIDesktopStep,
+} from "./utils/aiDesktopSessions";
 export { listAIBrowserEngines, launchAIBrowserSession } from "./utils/aiBrowserSessions";
 export type {
     AIBrowserEngine, AIBrowserAvailability, AIBrowserAccess, AIBrowserLaunchOptions, AIBrowserSession, AIBrowserStatus,
