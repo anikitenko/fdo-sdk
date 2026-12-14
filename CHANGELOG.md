@@ -14,6 +14,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.14.0...fdo-sdk-v1.15.0) (2026-12-14)
+
+
+### Features
+
+* add typed AI desktop sessions and capability checks ([#98](https://github.com/anikitenko/fdo-sdk/issues/98)) ([4ee0491](https://github.com/anikitenko/fdo-sdk/commit/4ee0491c0ba6bc470300f0817e3d40b7db4b6f8d))
+
 ## [1.14.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.13.0...fdo-sdk-v1.14.0) (2026-12-14)
 
 
