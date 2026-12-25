@@ -65,12 +65,41 @@ jobs:
       - run: npm run test:examples
       - run: npm run build
       - run: npm run verify:pack
+      - name: Pack and verify exact release tarball
+        id: pack-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_DIR="${RUNNER_TEMP}/fdo-release"
+          mkdir -p "${RELEASE_DIR}"
+          TARBALL_NAME="$(npm pack --ignore-scripts --pack-destination "${RELEASE_DIR}" | tail -n 1)"
+          TARBALL_PATH="${RELEASE_DIR}/${TARBALL_NAME}"
+          node scripts/generate-authoring-api.mjs \
+            --skip-example-check \
+            --tarball "${TARBALL_PATH}" \
+            --out "${RELEASE_DIR}/authoring-api.json"
+          node scripts/verify-authoring-api.mjs \
+            --tarball "${TARBALL_PATH}" \
+            --manifest "${RELEASE_DIR}/authoring-api.json" \
+            --require-tarball-sha256 \
+            --check-prompt Assistant.md
+          cp dist/authoring-api.schema.json "${RELEASE_DIR}/authoring-api.schema.json"
+          echo "tarball_path=${TARBALL_PATH}" >> "${GITHUB_OUTPUT}"
+      - name: Upload Authoring API Release Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: authoring-api-release
+          path: |
+            ${{ runner.temp }}/fdo-release/authoring-api.json
+            ${{ runner.temp }}/fdo-release/authoring-api.schema.json
+          if-no-files-found: error
       - name: Preflight publish context
         run: |
           echo "repo=${GITHUB_REPOSITORY}"
           echo "ref=${GITHUB_REF}"
           echo "workflow_ref=${GITHUB_WORKFLOW_REF}"
+          echo "tarball=${{ steps.pack-release.outputs.tarball_path }}"
           npm config get registry
-      - run: npm publish --provenance --access public
+      - run: npm publish "${{ steps.pack-release.outputs.tarball_path }}" --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}
