@@ -24,6 +24,7 @@ const schemaSourcePath = path.resolve(root, "scripts/authoring-api.schema.json")
 const schemaDestPath = path.resolve(root, "dist/authoring-api.schema.json");
 const tarballPath = typeof args.tarball === "string" ? path.resolve(root, args.tarball) : null;
 const skipExampleCheck = args["skip-example-check"] === true;
+const stampFromPath = typeof args["stamp-from"] === "string" ? path.resolve(root, args["stamp-from"]) : null;
 const maxBytes = typeof args["max-bytes"] === "string" ? Number(args["max-bytes"]) : DEFAULT_MAX_BYTES;
 
 if (!Number.isInteger(maxBytes) || maxBytes < 1024) {
@@ -358,7 +359,7 @@ function formatParamSignature(param) {
 
 function formatFunctionSignature(fn) {
   const typeParams = fn.getTypeParameters();
-  const tp = typeParams.length ? `<${typeParams.map((t) => cleanTypeText(t.getText(), 40)).join(", ")}>` : "";
+  const tp = typeParams.length ? `<${typeParams.map((t) => cleanTypeText(t.getText(), 140)).join(", ")}>` : "";
   const params = fn.getParameters().map(formatParamSignature).join(", ");
   const ret = cleanTypeText(fn.getReturnType().getText(fn), 90);
   return `${fn.getName() || "default"}${tp}(${params}): ${ret}`;
@@ -439,9 +440,16 @@ function extractClassMembers(cls) {
 
 function buildCompactTypeSummary(decl) {
   if (Node.isInterfaceDeclaration(decl)) {
-    const props = decl.getProperties().slice(0, 12).map((p) => `${p.getName()}${p.hasQuestionToken() ? "?" : ""}: ${cleanTypeText(p.getType().getText(p), 50)}`);
-    const suffix = decl.getProperties().length > 12 ? `; …+${decl.getProperties().length - 12}` : "";
-    return cleanTypeText(`interface ${decl.getName()} { ${props.join("; ")}${suffix} }`, 220);
+    const indexSigs = decl.getIndexSignatures().map((idx) => {
+      const keyType = idx.getKeyTypeNode()?.getText() ?? idx.getKeyType().getText(idx);
+      const returnType = idx.getReturnTypeNode()?.getText() ?? idx.getReturnType().getText(idx);
+      return `${idx.isReadonly() ? "readonly " : ""}[${idx.getKeyName()}: ${cleanTypeText(keyType, 30)}]: ${cleanTypeText(returnType, 90)}`;
+    });
+    const props = decl.getProperties().map((p) => `${p.getName()}${p.hasQuestionToken() ? "?" : ""}: ${cleanTypeText(p.getType().getText(p), 50)}`);
+    const members = [...indexSigs, ...props];
+    const shown = members.slice(0, 12);
+    const suffix = members.length > 12 ? `; …+${members.length - 12}` : "";
+    return cleanTypeText(`interface ${decl.getName()} { ${shown.join("; ")}${suffix} }`, 220);
   }
   if (Node.isTypeAliasDeclaration(decl)) {
     return cleanTypeText(`type ${decl.getName()} = ${decl.getTypeNode()?.getText() ?? decl.getType().getText(decl)}`, 220);
@@ -503,71 +511,152 @@ const SKIP_EXTERNAL_TYPES = new Set([
 
 function collectReferencedTypeNodes(decl) {
   const refs = [];
-  const visitTypeNode = (node) => {
+
+  const extendTypeParamScope = (typeParams, parentScope) => {
+    if (!typeParams || typeParams.length === 0) return parentScope;
+    const nextScope = new Set(parentScope);
+    for (const tp of typeParams) {
+      nextScope.add(tp.getName());
+    }
+    for (const tp of typeParams) {
+      const constraint = tp.getConstraint();
+      if (constraint) visitTypeNode(constraint, nextScope);
+      const defaultType = tp.getDefault();
+      if (defaultType) visitTypeNode(defaultType, nextScope);
+    }
+    return nextScope;
+  };
+
+  const collectInferNames = (node, out = new Set()) => {
+    if (!node) return out;
+    if (Node.isInferTypeNode(node)) {
+      const tp = node.getTypeParameter();
+      if (tp) out.add(tp.getName());
+    }
+    node.forEachChild((child) => collectInferNames(child, out));
+    return out;
+  };
+
+  const visitTypeNode = (node, scope) => {
     if (!node) return;
     if (Node.isTypeReference(node)) {
       const typeName = node.getTypeName();
+      const isSimpleIdent = Node.isIdentifier(typeName);
       const nameText = Node.isQualifiedName(typeName) ? typeName.getRight().getText() : typeName.getText();
-      if (!SKIP_EXTERNAL_TYPES.has(nameText) && nameText.length > 1) {
+      if (!(isSimpleIdent && scope.has(nameText)) && !SKIP_EXTERNAL_TYPES.has(nameText) && nameText.length > 1) {
         refs.push({ name: nameText, refNode: typeName });
       }
       for (const arg of node.getTypeArguments()) {
-        visitTypeNode(arg);
+        visitTypeNode(arg, scope);
       }
       return;
     }
     if (Node.isExpressionWithTypeArguments(node)) {
       const expr = node.getExpression();
       const nameText = expr.getText();
-      if (/^[A-Za-z_$][\w$]*$/.test(nameText)) {
+      if (!scope.has(nameText) && /^[A-Za-z_$][\w$]*$/.test(nameText)) {
         refs.push({ name: nameText, refNode: expr });
       }
       for (const arg of node.getTypeArguments()) {
-        visitTypeNode(arg);
+        visitTypeNode(arg, scope);
       }
       return;
     }
-    node.forEachChild(visitTypeNode);
+    if (Node.isFunctionTypeNode(node) || Node.isConstructorTypeNode(node)) {
+      const innerScope = extendTypeParamScope(typeof node.getTypeParameters === "function" ? node.getTypeParameters() : [], scope);
+      for (const p of node.getParameters()) visitTypeNode(p.getTypeNode(), innerScope);
+      visitTypeNode(node.getReturnTypeNode(), innerScope);
+      return;
+    }
+    if (Node.isCallSignatureDeclaration(node) || Node.isConstructSignatureDeclaration(node) || Node.isMethodSignature(node)) {
+      const innerScope = extendTypeParamScope(typeof node.getTypeParameters === "function" ? node.getTypeParameters() : [], scope);
+      for (const p of node.getParameters()) visitTypeNode(p.getTypeNode(), innerScope);
+      visitTypeNode(node.getReturnTypeNode(), innerScope);
+      return;
+    }
+    if (Node.isIndexSignatureDeclaration(node)) {
+      visitTypeNode(node.getKeyTypeNode(), scope);
+      visitTypeNode(node.getReturnTypeNode(), scope);
+      return;
+    }
+    if (Node.isMappedTypeNode(node)) {
+      const tp = node.getTypeParameter();
+      const innerScope = new Set(scope);
+      if (tp) {
+        innerScope.add(tp.getName());
+        const constraint = tp.getConstraint();
+        if (constraint) visitTypeNode(constraint, scope);
+      }
+      const nameType = node.getNameTypeNode();
+      if (nameType) visitTypeNode(nameType, innerScope);
+      visitTypeNode(node.getTypeNode(), innerScope);
+      return;
+    }
+    if (Node.isConditionalTypeNode(node)) {
+      visitTypeNode(node.getCheckType(), scope);
+      const extendsType = node.getExtendsType();
+      visitTypeNode(extendsType, scope);
+      const inferred = collectInferNames(extendsType);
+      const trueScope = inferred.size > 0 ? new Set([...scope, ...inferred]) : scope;
+      visitTypeNode(node.getTrueType(), trueScope);
+      visitTypeNode(node.getFalseType(), scope);
+      return;
+    }
+    if (Node.isTypeQuery(node)) {
+      // `typeof someValue` queries a value symbol, not a type reference.
+      return;
+    }
+    node.forEachChild((child) => visitTypeNode(child, scope));
   };
 
+  const baseScope = new Set();
+
   if (Node.isClassDeclaration(decl)) {
-    for (const ext of decl.getExtends() ? [decl.getExtends()] : []) visitTypeNode(ext);
-    for (const impl of decl.getImplements()) visitTypeNode(impl);
+    const clsScope = extendTypeParamScope(decl.getTypeParameters(), baseScope);
+    for (const ext of decl.getExtends() ? [decl.getExtends()] : []) visitTypeNode(ext, clsScope);
+    for (const impl of decl.getImplements()) visitTypeNode(impl, clsScope);
     for (const ctor of decl.getConstructors()) {
       if (ctor.getScope() === "private" || ctor.getScope() === "protected") continue;
-      for (const p of ctor.getParameters()) visitTypeNode(p.getTypeNode());
+      for (const p of ctor.getParameters()) visitTypeNode(p.getTypeNode(), clsScope);
     }
     for (const prop of decl.getProperties()) {
       if (prop.getScope() === "private" || prop.getScope() === "protected") continue;
-      visitTypeNode(prop.getTypeNode());
+      visitTypeNode(prop.getTypeNode(), clsScope);
+    }
+    for (const idx of decl.getMembers().filter(Node.isIndexSignatureDeclaration)) {
+      visitTypeNode(idx, clsScope);
     }
     for (const m of decl.getMethods()) {
       if (m.getScope() === "private" || m.getScope() === "protected") continue;
-      for (const p of m.getParameters()) visitTypeNode(p.getTypeNode());
-      visitTypeNode(m.getReturnTypeNode());
+      const mScope = extendTypeParamScope(m.getTypeParameters(), clsScope);
+      for (const p of m.getParameters()) visitTypeNode(p.getTypeNode(), mScope);
+      visitTypeNode(m.getReturnTypeNode(), mScope);
     }
     for (const g of decl.getGetAccessors()) {
       if (g.getScope() === "private" || g.getScope() === "protected") continue;
-      visitTypeNode(g.getReturnTypeNode());
+      visitTypeNode(g.getReturnTypeNode(), clsScope);
     }
     for (const s of decl.getSetAccessors()) {
       if (s.getScope() === "private" || s.getScope() === "protected") continue;
-      for (const p of s.getParameters()) visitTypeNode(p.getTypeNode());
+      for (const p of s.getParameters()) visitTypeNode(p.getTypeNode(), clsScope);
     }
   } else if (Node.isFunctionDeclaration(decl)) {
-    for (const p of decl.getParameters()) visitTypeNode(p.getTypeNode());
-    visitTypeNode(decl.getReturnTypeNode());
+    const fnScope = extendTypeParamScope(decl.getTypeParameters(), baseScope);
+    for (const p of decl.getParameters()) visitTypeNode(p.getTypeNode(), fnScope);
+    visitTypeNode(decl.getReturnTypeNode(), fnScope);
   } else if (Node.isInterfaceDeclaration(decl)) {
-    for (const ext of decl.getExtends()) visitTypeNode(ext);
-    for (const p of decl.getProperties()) visitTypeNode(p.getTypeNode());
-    for (const m of decl.getMethods()) {
-      for (const p of m.getParameters()) visitTypeNode(p.getTypeNode());
-      visitTypeNode(m.getReturnTypeNode());
-    }
+    const ifaceScope = extendTypeParamScope(decl.getTypeParameters(), baseScope);
+    for (const ext of decl.getExtends()) visitTypeNode(ext, ifaceScope);
+    for (const p of decl.getProperties()) visitTypeNode(p.getTypeNode(), ifaceScope);
+    for (const idx of decl.getIndexSignatures()) visitTypeNode(idx, ifaceScope);
+    for (const call of decl.getCallSignatures()) visitTypeNode(call, ifaceScope);
+    for (const ctor of decl.getConstructSignatures()) visitTypeNode(ctor, ifaceScope);
+    for (const m of decl.getMethods()) visitTypeNode(m, ifaceScope);
   } else if (Node.isTypeAliasDeclaration(decl)) {
-    visitTypeNode(decl.getTypeNode());
+    const aliasScope = extendTypeParamScope(decl.getTypeParameters(), baseScope);
+    visitTypeNode(decl.getTypeNode(), aliasScope);
   } else if (Node.isVariableDeclaration(decl)) {
-    visitTypeNode(decl.getTypeNode());
+    visitTypeNode(decl.getTypeNode(), baseScope);
   }
 
   return refs;
@@ -577,7 +666,11 @@ function resolveRefDeclarations(ref) {
   const sym = ref.refNode.getSymbol();
   if (!sym) return [];
   const target = sym.getAliasedSymbol() ?? sym;
-  return target.getDeclarations().filter((d) =>
+  const allDecls = target.getDeclarations();
+  if (allDecls.some((d) => Node.isTypeParameterDeclaration(d))) {
+    return null;
+  }
+  return allDecls.filter((d) =>
     Node.isClassDeclaration(d) ||
     Node.isInterfaceDeclaration(d) ||
     Node.isTypeAliasDeclaration(d) ||
@@ -587,6 +680,7 @@ function resolveRefDeclarations(ref) {
 
 // 1. Run example typecheck verification unless explicitly skipped.
 const exampleVerifyCmd = "tsc --project examples/tsconfig.json --noEmit";
+let stampedExamplesById = null;
 if (!skipExampleCheck) {
   console.log(`Verifying examples with: ${exampleVerifyCmd}`);
   execFileSync(
@@ -594,6 +688,12 @@ if (!skipExampleCheck) {
     [path.join(root, "node_modules/typescript/bin/tsc"), "--project", path.join(root, "examples/tsconfig.json"), "--noEmit"],
     { cwd: root, stdio: "inherit" }
   );
+} else if (stampFromPath) {
+  if (!fs.existsSync(stampFromPath)) {
+    throw new Error(`--stamp-from manifest does not exist: ${stampFromPath}`);
+  }
+  const previous = JSON.parse(fs.readFileSync(stampFromPath, "utf8"));
+  stampedExamplesById = new Map((previous.examples ?? []).map((ex) => [ex.id, ex]));
 }
 
 // 2. Load compiled declarations with ts-morph.
@@ -650,6 +750,10 @@ const visitedTypeIds = new Set();
 
 function registerTypeReference(ref, preferredDecls = null) {
   const decls = preferredDecls ?? resolveRefDeclarations(ref);
+  if (decls === null) {
+    // Resolved to a TypeParameterDeclaration — never treat as an external type.
+    return null;
+  }
   const name = ref.name;
 
   // Ignore generic single-letter type parameters that leak through AST walking.
@@ -874,6 +978,17 @@ for (const cfg of EXAMPLE_CONFIG) {
   const sf = exampleProject.createSourceFile(`/${cfg.path}`, sourceText, { overwrite: true });
   const usedEntrypoints = [];
   const usedSymbolIds = [];
+  const namespaceSpecs = new Map(); // localName -> entrypoint specifier
+
+  const recordSymbolUsage = (spec, symbolName) => {
+    const sym = symbolByEntrypointAndName.get(`${spec}::${symbolName}`);
+    if (sym) {
+      usedSymbolIds.push(sym.id);
+      if (!sym.exampleIds.includes(cfg.id)) {
+        sym.exampleIds.push(cfg.id);
+      }
+    }
+  };
 
   for (const imp of sf.getImportDeclarations()) {
     const spec = imp.getModuleSpecifierValue();
@@ -881,35 +996,89 @@ for (const cfg of EXAMPLE_CONFIG) {
     usedEntrypoints.push(spec);
 
     for (const named of imp.getNamedImports()) {
-      const importedName = named.getName();
-      const sym = symbolByEntrypointAndName.get(`${spec}::${importedName}`);
-      if (sym) {
-        usedSymbolIds.push(sym.id);
-        if (!sym.exampleIds.includes(cfg.id)) {
-          sym.exampleIds.push(cfg.id);
-        }
-      }
+      recordSymbolUsage(spec, named.getName());
     }
     const nsImport = imp.getNamespaceImport();
-    if (nsImport && spec === `${packageName}/ui`) {
-      // Namespace type import from /ui is tracked at entrypoint level.
+    if (nsImport) {
+      namespaceSpecs.set(nsImport.getText(), spec);
     }
+  }
+
+  if (namespaceSpecs.size > 0) {
+    const nsAliases = new Map(namespaceSpecs); // includes `alias: typeof NS` bindings
+
+    const registerTypeofAlias = (nameNode, typeNode) => {
+      if (!nameNode || !typeNode || !Node.isTypeQuery(typeNode)) return;
+      const exprName = typeNode.getExprName().getText();
+      const spec = namespaceSpecs.get(exprName);
+      if (spec) {
+        nsAliases.set(nameNode.getText(), spec);
+      }
+    };
+
+    sf.forEachDescendant((node) => {
+      if (Node.isParameterDeclaration(node) || Node.isVariableDeclaration(node) || Node.isPropertyDeclaration(node) || Node.isPropertySignature(node)) {
+        registerTypeofAlias(node.getNameNode(), node.getTypeNode());
+      } else if (Node.isTypeAliasDeclaration(node)) {
+        registerTypeofAlias(node.getNameNode(), node.getTypeNode());
+      }
+    });
+
+    sf.forEachDescendant((node) => {
+      if (Node.isPropertyAccessExpression(node)) {
+        const expr = node.getExpression();
+        if (Node.isIdentifier(expr)) {
+          const spec = nsAliases.get(expr.getText());
+          if (spec) recordSymbolUsage(spec, node.getName());
+        }
+      } else if (Node.isQualifiedName(node)) {
+        const left = node.getLeft();
+        if (Node.isIdentifier(left)) {
+          const spec = nsAliases.get(left.getText());
+          if (spec) recordSymbolUsage(spec, node.getRight().getText());
+        }
+      }
+    });
+  }
+
+  const fileSha256 = sha256File(absPath);
+  let verification;
+  if (!skipExampleCheck) {
+    verification = {
+      passed: true,
+      method: "typescript-typecheck",
+      command: exampleVerifyCmd,
+    };
+  } else if (stampedExamplesById) {
+    const prev = stampedExamplesById.get(cfg.id);
+    if (!prev || prev.path !== normalizePosixPath(cfg.path) || prev.sha256 !== fileSha256) {
+      throw new Error(
+        `Cannot stamp example ${cfg.id} from ${stampFromPath}: missing entry or sha256 mismatch for ${cfg.path}`
+      );
+    }
+    verification = {
+      passed: Boolean(prev.verification?.passed),
+      method: prev.verification?.method ?? "unknown",
+      command: prev.verification?.command ?? exampleVerifyCmd,
+    };
+  } else {
+    verification = {
+      passed: false,
+      method: "skipped",
+      command: exampleVerifyCmd,
+    };
   }
 
   examples.push({
     id: cfg.id,
     title: cfg.title,
     path: normalizePosixPath(cfg.path),
-    sha256: sha256File(absPath),
+    sha256: fileSha256,
     environments: cfg.environments,
     usedEntrypoints: uniqueSorted(usedEntrypoints),
     usedSymbolIds: uniqueSorted(usedSymbolIds),
     allowDeprecated: false,
-    verification: {
-      passed: true,
-      method: "typescript-typecheck",
-      command: exampleVerifyCmd,
-    },
+    verification,
   });
 }
 
