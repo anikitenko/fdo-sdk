@@ -153,3 +153,29 @@ jobs:
       - name: Plugin resource stability under low file-descriptor limit
         run: node scripts/stress-plugin-resources.cjs
       - run: npm run verify:pack
+      - name: Verify detached authoring-api against packed tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_DIR="${RUNNER_TEMP}/fdo-authoring-release"
+          mkdir -p "${RELEASE_DIR}"
+          TARBALL_NAME="$(npm pack --ignore-scripts --pack-destination "${RELEASE_DIR}" | tail -n 1)"
+          TARBALL_PATH="${RELEASE_DIR}/${TARBALL_NAME}"
+          node scripts/generate-authoring-api.mjs \
+            --skip-example-check \
+            --tarball "${TARBALL_PATH}" \
+            --out "${RELEASE_DIR}/authoring-api.json"
+          node scripts/verify-authoring-api.mjs \
+            --tarball "${TARBALL_PATH}" \
+            --manifest "${RELEASE_DIR}/authoring-api.json" \
+            --require-tarball-sha256 \
+            --check-prompt Assistant.md
+          cp dist/authoring-api.schema.json "${RELEASE_DIR}/authoring-api.schema.json"
+      - name: Upload Authoring API Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: authoring-api
+          path: |
+            ${{ runner.temp }}/fdo-authoring-release/authoring-api.json
+            ${{ runner.temp }}/fdo-authoring-release/authoring-api.schema.json
+          if-no-files-found: error
