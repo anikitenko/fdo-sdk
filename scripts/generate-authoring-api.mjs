@@ -210,10 +210,7 @@ const BACKEND_SOURCE_SUFFIXES = [
 ];
 
 const FRONTEND_EXACT = new Set([
-  "defineRenderOnLoad",
-  "defineRenderOnLoadActions",
   "disposeRenderOnLoadActions",
-  "isRenderOnLoadModule",
   "UICloseReason",
 ]);
 
