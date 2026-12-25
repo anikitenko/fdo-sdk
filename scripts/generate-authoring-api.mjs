@@ -440,9 +440,16 @@ function extractClassMembers(cls) {
 
 function buildCompactTypeSummary(decl) {
   if (Node.isInterfaceDeclaration(decl)) {
-    const props = decl.getProperties().slice(0, 12).map((p) => `${p.getName()}${p.hasQuestionToken() ? "?" : ""}: ${cleanTypeText(p.getType().getText(p), 50)}`);
-    const suffix = decl.getProperties().length > 12 ? `; …+${decl.getProperties().length - 12}` : "";
-    return cleanTypeText(`interface ${decl.getName()} { ${props.join("; ")}${suffix} }`, 220);
+    const indexSigs = decl.getIndexSignatures().map((idx) => {
+      const keyType = idx.getKeyTypeNode()?.getText() ?? idx.getKeyType().getText(idx);
+      const returnType = idx.getReturnTypeNode()?.getText() ?? idx.getReturnType().getText(idx);
+      return `${idx.isReadonly() ? "readonly " : ""}[${idx.getKeyName()}: ${cleanTypeText(keyType, 30)}]: ${cleanTypeText(returnType, 90)}`;
+    });
+    const props = decl.getProperties().map((p) => `${p.getName()}${p.hasQuestionToken() ? "?" : ""}: ${cleanTypeText(p.getType().getText(p), 50)}`);
+    const members = [...indexSigs, ...props];
+    const shown = members.slice(0, 12);
+    const suffix = members.length > 12 ? `; …+${members.length - 12}` : "";
+    return cleanTypeText(`interface ${decl.getName()} { ${shown.join("; ")}${suffix} }`, 220);
   }
   if (Node.isTypeAliasDeclaration(decl)) {
     return cleanTypeText(`type ${decl.getName()} = ${decl.getTypeNode()?.getText() ?? decl.getType().getText(decl)}`, 220);

@@ -228,6 +228,14 @@ describe("authoring-api generator & verifier", () => {
     expect(leaked).toEqual([]);
   });
 
+  it("includes index signatures in compact interface summaries such as DOMStyleMap", () => {
+    const domStyleMap = baseManifest.typeGraph["type:public:DOMStyleMap"];
+    expect(domStyleMap).toBeDefined();
+    expect(domStyleMap.summary).toBe(
+      "interface DOMStyleMap { [propertyOrSelector: string]: string | number | null | undefined | DOMStyleMap }"
+    );
+  });
+
   it("tracks namespace and typeof-namespace member usage in examples", () => {
     const ex = baseManifest.examples.find((e) => e.id === "ex:sdk-ui-components")!;
     expect(ex.usedSymbolIds).toContain("sym:./ui:mountDialog");
