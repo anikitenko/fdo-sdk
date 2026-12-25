@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { Project } from "ts-morph";
+import { Node, Project } from "ts-morph";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_WARN_BYTES,
@@ -19,6 +20,8 @@ import {
 const require = createRequire(import.meta.url);
 const { Ajv2020 } = require("ajv/dist/2020");
 
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const defaultBoundariesPath = path.join(scriptDir, "lib/authoring-api-boundaries.json");
 const root = process.cwd();
 const args = parseCliArgs(process.argv.slice(2));
 const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fdo-verify-authoring-api-")));
@@ -58,6 +61,56 @@ function isTypeDeclaration(decl) {
 function arraysEqual(a, b) {
   if (a.length !== b.length) return false;
   return a.every((v, i) => v === b[i]);
+}
+
+function diffArrays(expected, actual) {
+  const expectedSet = new Set(expected);
+  const actualSet = new Set(actual);
+  return {
+    missing: expected.filter((item) => !actualSet.has(item)),
+    extra: actual.filter((item) => !expectedSet.has(item)),
+  };
+}
+
+function resolveInsidePkgRoot(pkgRoot, relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) return null;
+  if (path.isAbsolute(relPath)) return null;
+  const resolved = path.resolve(pkgRoot, relPath);
+  if (resolved !== pkgRoot && !resolved.startsWith(pkgRoot + path.sep)) return null;
+  return resolved;
+}
+
+function sourceFileDeclaresTypeName(sourceFile, name) {
+  for (const cls of sourceFile.getClasses()) {
+    if (cls.getName() === name) return true;
+  }
+  for (const iface of sourceFile.getInterfaces()) {
+    if (iface.getName() === name) return true;
+  }
+  for (const alias of sourceFile.getTypeAliases()) {
+    if (alias.getName() === name) return true;
+  }
+  for (const en of sourceFile.getEnums()) {
+    if (en.getName() === name) return true;
+  }
+  for (const mod of sourceFile.getModules()) {
+    if (sourceFileDeclaresTypeName(mod, name)) return true;
+  }
+  // Check top-level variable statements / declarations if merged, or interface augmentations inside `declare global`.
+  let found = false;
+  sourceFile.forEachDescendant((node) => {
+    if (found) return;
+    if (
+      (Node.isInterfaceDeclaration(node) ||
+        Node.isTypeAliasDeclaration(node) ||
+        Node.isClassDeclaration(node) ||
+        Node.isEnumDeclaration(node)) &&
+      node.getName() === name
+    ) {
+      found = true;
+    }
+  });
+  return found;
 }
 
 function verifyPromptDrift(promptPath, pkgName, entrypointsBySpecifier, symbolNamesBySpecifier) {
@@ -126,6 +179,9 @@ try {
   const schemaPath = typeof args.schema === "string"
     ? path.resolve(root, args.schema)
     : path.join(pkgRoot, "dist/authoring-api.schema.json");
+  const boundariesPath = typeof args.boundaries === "string"
+    ? path.resolve(root, args.boundaries)
+    : defaultBoundariesPath;
 
   if (!fs.existsSync(manifestPath)) fail(1, "Exact build artifact", `Missing manifest: ${manifestPath}`);
   if (!fs.existsSync(schemaPath)) fail(1, "Exact build artifact", `Missing schema: ${schemaPath}`);
@@ -201,8 +257,16 @@ try {
   for (const sym of artifact.symbols) {
     if (symbolsById.has(sym.id)) fail(3, "Schema & graph integrity", `Duplicate symbol id: ${sym.id}`);
     symbolsById.set(sym.id, sym);
-    if (!entrypointsBySpecifier.has(sym.entrypoint)) {
+    const ep = entrypointsBySpecifier.get(sym.entrypoint);
+    if (!ep) {
       fail(3, "Schema & graph integrity", `Symbol ${sym.id} references unknown entrypoint ${sym.entrypoint}`);
+    }
+    if (sym.exportKey !== ep.exportKey) {
+      fail(3, "Schema & graph integrity", `Symbol ${sym.id} exportKey "${sym.exportKey}" !== entrypoint exportKey "${ep.exportKey}"`);
+    }
+    const expectedId = `sym:${ep.exportKey}:${sym.name}`;
+    if (sym.id !== expectedId) {
+      fail(3, "Schema & graph integrity", `Symbol id "${sym.id}" does not match canonical "${expectedId}"`);
     }
     if (!symbolNamesBySpecifier.has(sym.entrypoint)) symbolNamesBySpecifier.set(sym.entrypoint, new Set());
     symbolNamesBySpecifier.get(sym.entrypoint).add(sym.name);
@@ -293,7 +357,8 @@ try {
     if (ep.dtsPath !== expectedDts) {
       fail(4, "package.json#exports parity", `dtsPath mismatch for ${ep.specifier}: ${ep.dtsPath} !== ${expectedDts}`);
     }
-    if (!fs.existsSync(path.join(pkgRoot, ep.dtsPath))) {
+    const dtsAbs = resolveInsidePkgRoot(pkgRoot, ep.dtsPath);
+    if (!dtsAbs || !fs.existsSync(dtsAbs)) {
       fail(4, "package.json#exports parity", `Missing dtsPath inside tarball: ${ep.dtsPath}`);
     }
     for (const cond of ["import", "require", "default"]) {
@@ -301,14 +366,15 @@ try {
       if (ep.jsPaths[cond] !== expectedJs) {
         fail(4, "package.json#exports parity", `jsPaths.${cond} mismatch for ${ep.specifier}: ${ep.jsPaths[cond]} !== ${expectedJs}`);
       }
-      if (!fs.existsSync(path.join(pkgRoot, ep.jsPaths[cond]))) {
+      const jsAbs = resolveInsidePkgRoot(pkgRoot, ep.jsPaths[cond]);
+      if (!jsAbs || !fs.existsSync(jsAbs)) {
         fail(4, "package.json#exports parity", `Missing jsPaths.${cond} inside tarball: ${ep.jsPaths[cond]}`);
       }
     }
   }
   pass(4, "package.json#exports parity", `${artifact.entrypoints.length} entrypoints match tarball exports and files exist`);
 
-  // 5. runtime vs type-only contract (verified against extracted tarball bundles and .d.ts)
+  // 5. Two-way export reconciliation, runtime vs type-only contract, declarationPath, and typeGraph export points
   const pkgRequire = createRequire(path.join(pkgRoot, "package.json"));
   const dtsProject = new Project({ compilerOptions: { skipLibCheck: true, moduleResolution: 100 } });
   const collectDtsFiles = (dir) => {
@@ -324,51 +390,208 @@ try {
     dtsProject.addSourceFileAtPath(dtsFile);
   }
 
+  const publicTypeExportsBySpecifier = new Map(); // specifier -> Set<name>
+  const allPublicTypeExports = new Set();
+  const publicTypeDeclPathsBySpecifier = new Map(); // specifier -> Map<name, Set<relPath>>
+
   for (const ep of artifact.entrypoints) {
     const runtimeMod = pkgRequire(path.join(pkgRoot, ep.jsPaths.require));
     const runtimeNames = Object.keys(runtimeMod).filter((k) => k !== "__esModule").sort(asciiCompare);
     const runtimeSet = new Set(runtimeNames);
     if (!arraysEqual([...ep.runtimeExportNames].sort(asciiCompare), runtimeNames)) {
-      const missingInManifest = runtimeNames.filter((n) => !ep.runtimeExportNames.includes(n));
-      const extraInManifest = ep.runtimeExportNames.filter((n) => !runtimeSet.has(n));
+      const { missing, extra } = diffArrays(runtimeNames, ep.runtimeExportNames);
       fail(
         5,
         "runtime vs type-only contract",
-        `${ep.specifier} runtime export drift (missing: [${missingInManifest.join(", ")}], extra: [${extraInManifest.join(", ")}])`
+        `${ep.specifier} runtime export drift (missing: [${missing.join(", ")}], extra: [${extra.join(", ")}])`
       );
     }
 
     const sf = dtsProject.getSourceFileOrThrow(path.join(pkgRoot, ep.dtsPath));
     const dtsExports = sf.getExportedDeclarations();
+    const dtsExportNames = Array.from(dtsExports.keys()).sort(asciiCompare);
 
+    // Two-way reconciliation: entrypoint.exportNames <-> actual .d.ts exports
+    if (!arraysEqual([...ep.exportNames].sort(asciiCompare), dtsExportNames)) {
+      const { missing, extra } = diffArrays(dtsExportNames, ep.exportNames);
+      fail(
+        5,
+        "runtime vs type-only contract",
+        `${ep.specifier} exportNames drift vs ${ep.dtsPath} (missing: [${missing.join(", ")}], extra: [${extra.join(", ")}])`
+      );
+    }
+
+    // Two-way reconciliation: symbols[] <-> actual .d.ts exports
     const epSymbols = artifact.symbols.filter((s) => s.entrypoint === ep.specifier);
+    const manifestSymbolNames = epSymbols.map((s) => s.name).sort(asciiCompare);
+    if (!arraysEqual(manifestSymbolNames, dtsExportNames)) {
+      const { missing, extra } = diffArrays(dtsExportNames, manifestSymbolNames);
+      fail(
+        5,
+        "runtime vs type-only contract",
+        `${ep.specifier} symbols[] drift vs ${ep.dtsPath} (missing: [${missing.join(", ")}], extra: [${extra.join(", ")}])`
+      );
+    }
+
+    const epPublicTypes = new Set();
+    const epPublicTypePaths = new Map();
+    publicTypeExportsBySpecifier.set(ep.specifier, epPublicTypes);
+    publicTypeDeclPathsBySpecifier.set(ep.specifier, epPublicTypePaths);
+
+    for (const [name, decls] of dtsExports) {
+      if (decls.some(isTypeDeclaration)) {
+        epPublicTypes.add(name);
+        allPublicTypeExports.add(name);
+        const typePaths = new Set(
+          decls
+            .filter(isTypeDeclaration)
+            .map((d) => normalizePosixPath(path.relative(pkgRoot, d.getSourceFile().getFilePath())))
+        );
+        epPublicTypePaths.set(name, typePaths);
+      }
+    }
+
+    const expectedRuntimeFromSymbols = [];
+    const expectedTypeOnlyFromSymbols = [];
+    let countRuntimeOnly = 0;
+    let countTypeOnly = 0;
+    let countBoth = 0;
+
     for (const sym of epSymbols) {
       const decls = dtsExports.get(sym.name);
       if (!decls || decls.length === 0) {
         fail(5, "runtime vs type-only contract", `${ep.specifier}#${sym.name} missing in packaged ${ep.dtsPath}`);
       }
+
+      // Exact declarationPath existence & match against real exported declarations.
+      const declAbs = resolveInsidePkgRoot(pkgRoot, sym.declarationPath);
+      if (!declAbs || !fs.existsSync(declAbs)) {
+        fail(5, "runtime vs type-only contract", `Symbol ${sym.id} declarationPath does not exist in tarball: ${sym.declarationPath}`);
+      }
+      const actualDeclPaths = new Set(
+        decls.map((d) => normalizePosixPath(path.relative(pkgRoot, d.getSourceFile().getFilePath())))
+      );
+      if (!actualDeclPaths.has(normalizePosixPath(sym.declarationPath))) {
+        fail(
+          5,
+          "runtime vs type-only contract",
+          `Symbol ${sym.id} declarationPath "${sym.declarationPath}" does not match actual declaration(s): [${Array.from(actualDeclPaths).sort(asciiCompare).join(", ")}]`
+        );
+      }
+
       const inRuntime = runtimeSet.has(sym.name);
       const hasVal = decls.some(isRuntimeDeclaration);
       const hasType = decls.some(isTypeDeclaration);
+      const expectedImportKind = hasVal && hasType && inRuntime
+        ? "both"
+        : (hasVal || inRuntime)
+          ? "runtime"
+          : "type-only";
 
-      if (sym.importKind === "runtime") {
-        if (!inRuntime) fail(5, "runtime vs type-only contract", `${sym.id} marked runtime but absent from runtime bundle`);
-      } else if (sym.importKind === "both") {
-        if (!inRuntime) fail(5, "runtime vs type-only contract", `${sym.id} marked both but absent from runtime bundle`);
-        if (!hasVal || !hasType) fail(5, "runtime vs type-only contract", `${sym.id} marked both but declaration lacks value or type`);
-      } else if (sym.importKind === "type-only") {
-        if (inRuntime) fail(5, "runtime vs type-only contract", `${sym.id} marked type-only but exists in runtime bundle`);
-        if (!hasType) fail(5, "runtime vs type-only contract", `${sym.id} marked type-only but lacks type declaration`);
+      if (sym.importKind !== expectedImportKind) {
+        fail(
+          5,
+          "runtime vs type-only contract",
+          `${sym.id} importKind "${sym.importKind}" does not match tarball "${expectedImportKind}" (inRuntime=${inRuntime}, hasVal=${hasVal}, hasType=${hasType})`
+        );
+      }
+
+      if (sym.importKind === "both") {
+        countBoth += 1;
+        expectedRuntimeFromSymbols.push(sym.name);
+      } else if (sym.importKind === "runtime") {
+        countRuntimeOnly += 1;
+        expectedRuntimeFromSymbols.push(sym.name);
+      } else {
+        countTypeOnly += 1;
+        expectedTypeOnlyFromSymbols.push(sym.name);
+      }
+    }
+
+    expectedRuntimeFromSymbols.sort(asciiCompare);
+    expectedTypeOnlyFromSymbols.sort(asciiCompare);
+
+    if (!arraysEqual([...ep.runtimeExportNames].sort(asciiCompare), expectedRuntimeFromSymbols)) {
+      const { missing, extra } = diffArrays(expectedRuntimeFromSymbols, ep.runtimeExportNames);
+      fail(5, "runtime vs type-only contract", `${ep.specifier} runtimeExportNames drift vs symbols[] (missing: [${missing.join(", ")}], extra: [${extra.join(", ")}])`);
+    }
+    if (!arraysEqual([...ep.typeOnlyExportNames].sort(asciiCompare), expectedTypeOnlyFromSymbols)) {
+      const { missing, extra } = diffArrays(expectedTypeOnlyFromSymbols, ep.typeOnlyExportNames);
+      fail(5, "runtime vs type-only contract", `${ep.specifier} typeOnlyExportNames drift vs symbols[] (missing: [${missing.join(", ")}], extra: [${extra.join(", ")}])`);
+    }
+    if (
+      ep.counts.total !== epSymbols.length ||
+      ep.counts.runtime !== countRuntimeOnly ||
+      ep.counts.typeOnly !== countTypeOnly ||
+      ep.counts.both !== countBoth
+    ) {
+      fail(5, "runtime vs type-only contract", `${ep.specifier} entrypoint.counts mismatch vs symbols[]`);
+    }
+  }
+
+  // Real export-point verification for every typeGraph node.
+  for (const [key, node] of Object.entries(typeGraph)) {
+    if (node.visibility === "public") {
+      if (!node.importable || !node.id.startsWith("type:public:") || !node.importSpecifier) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} has inconsistent public visibility metadata`);
+      }
+      const exportedTypes = publicTypeExportsBySpecifier.get(node.importSpecifier);
+      if (!exportedTypes || !exportedTypes.has(node.name)) {
+        fail(
+          5,
+          "runtime vs type-only contract",
+          `typeNode ${key} claims public import "${node.name}" from "${node.importSpecifier}", but it is not exported as a type there`
+        );
+      }
+      if (node.declarationPath !== null) {
+        const declAbs = resolveInsidePkgRoot(pkgRoot, node.declarationPath);
+        if (!declAbs || !fs.existsSync(declAbs)) {
+          fail(5, "runtime vs type-only contract", `typeNode ${key} declarationPath does not exist in tarball: ${node.declarationPath}`);
+        }
+        const expectedPaths = publicTypeDeclPathsBySpecifier.get(node.importSpecifier)?.get(node.name);
+        if (!expectedPaths || !expectedPaths.has(normalizePosixPath(node.declarationPath))) {
+          fail(
+            5,
+            "runtime vs type-only contract",
+            `typeNode ${key} declarationPath "${node.declarationPath}" does not match actual declaration(s) for ${node.importSpecifier}#${node.name}`
+          );
+        }
+      }
+    } else if (node.visibility === "internal-only") {
+      if (node.importable || node.importSpecifier !== null || !node.id.startsWith("type:internal:")) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} has inconsistent internal-only metadata`);
+      }
+      if (allPublicTypeExports.has(node.name)) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} marked internal-only but "${node.name}" is publicly exported`);
+      }
+      if (!node.declarationPath || !normalizePosixPath(node.declarationPath).startsWith("dist/@types/")) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} internal-only node must have declarationPath under dist/@types/`);
+      }
+      const declAbs = resolveInsidePkgRoot(pkgRoot, node.declarationPath);
+      if (!declAbs || !fs.existsSync(declAbs)) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} declarationPath does not exist in tarball: ${node.declarationPath}`);
+      }
+      const sf = dtsProject.getSourceFile(declAbs);
+      if (!sf || !sourceFileDeclaresTypeName(sf, node.name)) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} declarationPath "${node.declarationPath}" does not declare "${node.name}"`);
+      }
+    } else if (node.visibility === "external") {
+      if (node.importable || node.importSpecifier !== null || node.declarationPath !== null || !node.id.startsWith("type:external:")) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} has inconsistent external metadata`);
+      }
+      if (allPublicTypeExports.has(node.name)) {
+        fail(5, "runtime vs type-only contract", `typeNode ${key} marked external but "${node.name}" is publicly exported by the package`);
       }
     }
   }
+
   pass(
     5,
     "runtime vs type-only contract",
-    `All ${artifact.symbols.length} symbols match extracted tarball runtime exports and .d.ts declarations`
+    `Two-way export parity, declarationPath, importKind, and ${typeNodes.length} typeGraph export points verified against tarball`
   );
 
-  // 6. backend / frontend / shared boundaries
+  // 6. backend / frontend / shared boundaries (including independent boundary fixtures)
   for (const sym of artifact.symbols) {
     const ep = entrypointsBySpecifier.get(sym.entrypoint);
     if (!ep.allowedEnvironments.includes(sym.environment)) {
@@ -379,6 +602,26 @@ try {
       );
     }
   }
+
+  if (!fs.existsSync(boundariesPath)) {
+    fail(6, "Environment boundaries", `Missing independent boundary fixtures file: ${boundariesPath}`);
+  }
+  const boundaryFixtures = JSON.parse(fs.readFileSync(boundariesPath, "utf8"));
+  const pinnedSymbols = boundaryFixtures.symbols ?? {};
+  for (const [symId, expectedEnv] of Object.entries(pinnedSymbols)) {
+    const sym = symbolsById.get(symId);
+    if (!sym) {
+      fail(6, "Environment boundaries", `Boundary fixture symbol ${symId} is missing from manifest`);
+    }
+    if (sym.environment !== expectedEnv) {
+      fail(
+        6,
+        "Environment boundaries",
+        `Boundary fixture violation: ${symId} has environment "${sym.environment}", expected "${expectedEnv}"`
+      );
+    }
+  }
+
   for (const ex of artifact.examples) {
     const exEnvs = new Set(ex.environments);
     for (const symId of ex.usedSymbolIds) {
@@ -394,15 +637,19 @@ try {
       }
     }
   }
-  pass(6, "Environment boundaries", "No backend/frontend/shared boundary violations across symbols or examples");
+  pass(
+    6,
+    "Environment boundaries",
+    `No boundary violations across symbols, ${Object.keys(pinnedSymbols).length} pinned fixtures, or examples`
+  );
 
   // 7. Verified examples
   for (const ex of artifact.examples) {
     if (ex.verification.passed !== true) {
-      fail(7, "Verified examples", `Example ${ex.id} has verification.passed !== true`);
+      fail(7, "Verified examples", `Example ${ex.id} has verification.passed !== true (method=${ex.verification.method})`);
     }
-    const exAbs = path.join(pkgRoot, ex.path);
-    if (!fs.existsSync(exAbs)) {
+    const exAbs = resolveInsidePkgRoot(pkgRoot, ex.path);
+    if (!exAbs || !fs.existsSync(exAbs)) {
       fail(7, "Verified examples", `Example ${ex.id} file missing from tarball: ${ex.path}`);
     }
     const liveHash = sha256File(exAbs);

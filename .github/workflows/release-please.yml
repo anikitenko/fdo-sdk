@@ -76,6 +76,7 @@ jobs:
           TARBALL_PATH="${RELEASE_DIR}/${TARBALL_NAME}"
           node scripts/generate-authoring-api.mjs \
             --skip-example-check \
+            --stamp-from dist/authoring-api.json \
             --tarball "${TARBALL_PATH}" \
             --out "${RELEASE_DIR}/authoring-api.json"
           node scripts/verify-authoring-api.mjs \
