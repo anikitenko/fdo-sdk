@@ -112,6 +112,7 @@ function simulate(version = "1.17.0") {
     },
     publish() {
       state.archives.push(state.bytes);
+      if (state.outageAfterSubmit) state.offline = true;
       if (state.publish === "submitted" || state.accepted) state.registry = { name, version, dist };
       return state.publish;
     },
@@ -210,6 +211,55 @@ test("definite npm rejection permits only a retry with the same verified archive
   await run("label");
   assert.equal(state.archives.length, 2);
   assert.deepEqual(state.archives[0], state.archives[1]);
+});
+
+const journalStates = state => state.comments.map(c => JSON.parse(c.body.split("\n").at(-1)).state);
+
+for (const code of ["E401", "E403", "ENEEDAUTH", "EOTP"]) {
+  test(code + " survives a failed follow-up lookup and permits exactly one verified retry", async () => {
+    const { state, start, run } = simulate();
+    await start();
+    await run("tag");
+    const original = Buffer.from(state.bytes);
+    state.publish = npmOutcome({ status: 1, stdout: JSON.stringify({ error: { code } }) });
+    state.outageAfterSubmit = true;
+    await assert.rejects(run("publish"), /registry unavailable/);
+    assert.deepEqual(journalStates(state), ["verified", "sending", "rejected"]);
+    await assert.rejects(run("publish"), /registry unavailable/);
+
+    state.offline = state.outageAfterSubmit = false;
+    state.publish = "submitted";
+    await start();
+    await run("tag");
+    await assert.rejects(run("publish", { RELEASE_SHA: other }));
+    state.bytes = Buffer.concat([original, Buffer.from("x")]);
+    await assert.rejects(run("publish"), /archive/);
+    state.bytes = original;
+    state.registry = { name, version: "1.17.0", dist: { integrity: "sha512-other" } };
+    await assert.rejects(run("publish"), /conflicting registry/);
+    assert.equal(state.archives.length, 1);
+    state.registry = null;
+    await run("publish");
+    await run("publish");
+    await run("label");
+    assert.deepEqual(journalStates(state), ["verified", "sending", "rejected", "sending", "published"]);
+    assert.deepEqual(state.archives, [original, original]);
+    assert.equal(state.verifications, 1);
+  });
+}
+
+test("matching registry identity after rejection and outage reconciles without another submission", async () => {
+  const { state, start, run } = simulate();
+  await start();
+  await run("tag");
+  state.publish = "rejected";
+  state.accepted = state.outageAfterSubmit = true;
+  await assert.rejects(run("publish"), /registry unavailable/);
+  state.offline = false;
+  await run("publish");
+  await run("label");
+  assert.equal(state.archives.length, 1);
+  assert.deepEqual(journalStates(state), ["verified", "sending", "rejected", "published"]);
 });
 
 test("ambiguous accepted npm response reconciles SHA-512 before labels and never republishes", async () => {

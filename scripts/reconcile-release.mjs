@@ -185,8 +185,9 @@ export async function reconcile(stage, io, env) {
     assert(["verified", "rejected"].includes(log.state), "ambiguous publication, reconcile registry before retry");
     await log.record("sending");
     const outcome = io.publish();
+    // A registry outage must not erase a definite rejection of this attempt.
+    if (outcome === "rejected") await log.record("rejected");
     if (!await checkRegistry()) {
-      if (outcome === "rejected") await log.record("rejected");
       throw Error("publication unconfirmed: " + outcome);
     }
   }
