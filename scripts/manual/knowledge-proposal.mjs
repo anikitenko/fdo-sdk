@@ -1,72 +1,110 @@
-// Manual, mock-only. No provider adapter, credential reader or merge operation.
 import assert from "node:assert/strict";
+import { isUtf8 } from "node:buffer";
+import { sha256Buffer } from "../lib/authoring-api-lib.mjs";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import { regularFile } from "../lib/package-path.mjs";
+import { hash, limits, mock, prepare } from "./proposal-contract.mjs";
 
-const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const profile = { id: "offline-alias-v1", requests: 1, inputBytes: 4096, outputBytes: 1024 };
-const revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-assert.match(revision, /^[0-9a-f]{40}$/);
-const { name, version } = JSON.parse(fs.readFileSync("package.json"));
-const { concepts } = JSON.parse(fs.readFileSync("scripts/knowledge/grammar.json"));
-const request = {
-  profile, revision, name, version,
-  instruction: "Suggest one new lowercase alias for a listed concept and cite one of its rules.",
-  concepts: concepts.map(({ id, aliases, ruleIds }) => ({ id, aliases, ruleIds })),
-};
-assert(Buffer.byteLength(JSON.stringify(request)) <= profile.inputBytes);
-const digest = hash(request);
-const approval = ["mock", hash(profile), revision, digest].join(":");
-const header = { schemaVersion: "1.0.0", status: "needs-review", revision, digest };
-
-function preflight(env) {
-  assert.equal(env.REVIEWED_REVISION, revision, "Revision mismatch");
-  assert.equal(env.INPUT_DIGEST, digest, "Input mismatch");
-  assert(env.MOCK_APPROVAL === approval, "Protected approval missing or stale");
+const root = "knowledge-candidates";
+const write = (name, bytes) => fs.writeFileSync(root + "/" + name, bytes, { flag: "wx", mode: 0o600 });
+const save = (name, data) => write(name, JSON.stringify(data));
+const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+function read(name, limit, approvedDigest) {
+  const file = regularFile(".", root + "/" + name);
+  assert(fs.statSync(file).size <= limit);
+  const bytes = fs.readFileSync(file);
+  assert(bytes.length > 0 && bytes.length <= limit);
+  if (approvedDigest !== undefined) assert(sha256Buffer(bytes) === approvedDigest);
+  assert(!bytes.subarray(0, bom.length).equals(bom) && isUtf8(bytes));
+  return bytes;
 }
 
-function validate(data) {
-  const { conceptId, alias, ruleId } = data;
-  assert.deepEqual(data, { ...header, conceptId, alias, ruleId });
-  assert.match(alias, /^[a-z][a-z0-9-]{1,31}$/);
-  assert(!["retry", "failed", "requests", "plugin", "markup"].includes(alias), "Context required");
-  assert(!concepts.some(c => c.aliases.includes(alias) || c.id === alias), "Alias already used");
-  assert(concepts.find(c => c.id === conceptId)?.ruleIds.includes(ruleId), "Unrelated rule");
+function canonicalJson(bytes) {
+  const data = JSON.parse(bytes.toString("utf8"));
+  assert(bytes.equals(Buffer.from(JSON.stringify(data))));
+  return data;
 }
 
-const [command, file] = process.argv.slice(2);
-const mock = () => ({ ...header, conceptId: "persistence", alias: "durability", ruleId: "flush" });
-if (command === "digest") {
-  console.log(JSON.stringify(request, null, 2));
-  console.log("Profile SHA-256", hash(profile), "Request SHA-256", digest);
-} else if (command === "mock") {
-  preflight(process.env);
-  fs.mkdirSync("knowledge-candidates", { mode: 0o700 });
-  const candidate = mock();
-  validate(candidate);
-  const bytes = JSON.stringify(candidate);
-  assert(Buffer.byteLength(bytes) <= profile.outputBytes);
-  fs.writeFileSync("knowledge-candidates/proposal.json", bytes, { flag: "wx", mode: 0o600 });
-} else if (command === "validate") {
-  const stat = fs.lstatSync(file);
-  assert(stat.isFile() && stat.size <= profile.outputBytes);
-  const bytes = fs.readFileSync(file, "utf8");
-  const candidate = JSON.parse(bytes);
-  assert.equal(JSON.stringify(candidate), bytes, "Expected canonical mock JSON");
-  validate(candidate);
-  console.log("Valid proposal. Maintainer review required.");
-} else if (command === "self-test") {
-  const env = { REVIEWED_REVISION: revision, INPUT_DIGEST: digest, MOCK_APPROVAL: approval };
-  preflight(env);
-  preflight(env); // Stateless. A fresh workspace may reuse the same matching approval.
-  for (const key of Object.keys(env)) assert.throws(() => preflight({ ...env, [key]: "" }));
-  validate(mock());
-  for (const patch of [
-    { status: "approved" }, { revision: "stale" }, { digest: "wrong" }, { code: "run" },
-    { conceptId: "unknown" }, { ruleId: "metadata" }, { alias: "flush" }, { alias: "retry" }, { alias: "../escape" },
-  ]) assert.throws(() => validate({ ...mock(), ...patch }));
-  console.log("Passed offline preflight and proposal validation controls.");
-} else {
-  throw Error("Expected digest, mock, validate or self-test");
+const env = process.env;
+const [command, ...extra] = process.argv.slice(2);
+let metadata = {};
+async function main() {
+  assert(!extra.length);
+  if (command === "self-test") {
+    execFileSync(process.execPath, ["--test", fileURLToPath(new URL("proposal-tests.mjs", import.meta.url))],
+      { stdio: "inherit" });
+    return;
+  }
+  if (command === "digest" || command === "preflight") {
+    const { publicContext } = await import("./proposal-review.mjs");
+    const context = publicContext();
+    const { revision, profile, body, digest } = prepare(context, env);
+    if (command === "preflight") {
+      assert(revision === env.REVIEWED_REVISION && digest === env.INPUT_DIGEST);
+      if (env.GITHUB_ACTIONS) assert(revision === env.GITHUB_SHA);
+    }
+    fs.mkdirSync(root, { mode: 0o700, recursive: true });
+    assert(fs.lstatSync(root).isDirectory());
+    save(command === "digest" ? "request.json" : "input.json", command === "digest" ? body : context);
+    console.log(JSON.stringify({ revision, profile, digest, bytes: Buffer.byteLength(JSON.stringify(body)) }));
+    return;
+  }
+  if (command === "mock" || command === "live") {
+    const input = read("input.json", limits.requestBytes);
+    const context = canonicalJson(input);
+    const request = prepare(context, env);
+    // The existing input approval covers the entire request including this exact string.
+    assert(input.equals(Buffer.from(request.body.input)));
+    const { revision, profile, digest } = request;
+    assert(profile.mode === command && revision === env.REVIEWED_REVISION && digest === env.INPUT_DIGEST);
+    metadata = { revision, model: profile.model, digest };
+    const result = command === "mock" ? mock(request) :
+      await (await import("./proposal-transport.mjs")).propose(context, env);
+    save("proposal.json", result);
+    const proposalDigest = hash(result);
+    console.log(JSON.stringify({ ...metadata, proposalDigest, usage: result.usage,
+      estimatedMicroUsd: result.estimatedMicroUsd, outcome: result.status }));
+    if (env.GITHUB_ACTIONS) fs.appendFileSync(env.GITHUB_OUTPUT, "proposal=" + proposalDigest + "\n");
+    return;
+  }
+  if (command === "validate") {
+    if (env.GITHUB_ACTIONS) assert(env.PROPOSAL_DIGEST && env.GITHUB_SHA === env.REVIEWED_REVISION);
+    const proposal = canonicalJson(read("proposal.json", 4096, env.PROPOSAL_DIGEST));
+    if (env.GITHUB_ACTIONS) {
+      if (env.MODE === "live") assert(proposal.runId === env.GITHUB_RUN_ID);
+    }
+    const { review } = await import("./proposal-review.mjs");
+    const { patch, report } = review(env, proposal);
+    fs.mkdirSync(root + "/review", { mode: 0o700 });
+    save("review/proposal.json", proposal);
+    save("review/report.json", report);
+    write("review/changes.patch", patch);
+    console.log(JSON.stringify(report));
+    return;
+  }
+  if (command === "promote") {
+    assert(!env.GITHUB_ACTIONS);
+    assert(env.APPROVE_PROPOSAL && env.APPROVE_PATCH);
+    const proposal = read("review/proposal.json", 4096, env.APPROVE_PROPOSAL);
+    const patch = read("review/changes.patch", 8192, env.APPROVE_PATCH);
+    const report = read("review/report.json", 4096);
+    canonicalJson(report);
+    const { promote } = await import("./proposal-review.mjs");
+    const branch = promote(env, canonicalJson(proposal), patch, report);
+    console.log("Review staged changes on", branch);
+    return;
+  }
+  throw Error("command");
+}
+
+try {
+  await main();
+} catch (error) {
+  // Never log the transport error, assertion values, request or candidate.
+  const outcome = ["timeout", "rejected-response", "transport-error"].includes(error.message)
+    ? error.message : "rejected";
+  console.error(JSON.stringify({ ...metadata, ...error.billing, outcome }));
+  process.exitCode = 1;
 }

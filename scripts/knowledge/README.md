@@ -45,14 +45,9 @@ The consumer resolves the public JSON paths, compiles examples and trusted recip
 
 ## Optional proposal review
 
-This path is manual and independent of installation, compilation, tests, CI and release-please. The only implemented generator is a scripted, offline mock. Run `node scripts/manual/knowledge-proposal.mjs self-test` explicitly to exercise synthetic approval and rejection controls.
+Use the [manual proposal runbook](../manual/README.md) only before selected releases. The workflow requires an explicit dispatch on reviewed main. A maintainer can skip it entirely. Run `node scripts/manual/knowledge-proposal.mjs self-test` after build for the offline transport, compilation and disposable promotion checks.
 
-1. On the reviewed main revision, inspect `node scripts/manual/knowledge-proposal.mjs digest`. Check the full bounded request, exact commit, profile SHA-256 and request SHA-256. Require independent approval for that input.
-2. Before any dispatch, protect the `knowledge-proposals` environment with required reviewers, restrict to main and prevent self-review. Set its non-secret `KNOWLEDGE_MOCK_APPROVAL` variable to `mock:<profile SHA-256>:<40-character revision>:<request SHA-256>`. Dispatch the mock workflow manually with the same revision and request digest. Remove the approval after use. The check is stateless. Matching approval can be reused across runs or fresh workspaces until removed. Exclusive file creation only prevents a local overwrite. Required reviewers and branch restrictions are external settings that must be confirmed by the operator before dispatch. The workflow cannot attest that they are configured.
-3. The read-only workflow exports a short-lived JSON proposal. A separate job rechecks the revision, digest, shape, bounds, alias uniqueness and rule membership without the approval. To repeat validation locally use `node scripts/manual/knowledge-proposal.mjs validate PATH_TO_PROPOSAL_JSON`. Only alias suggestions are allowed. No candidate directory is a compiler input.
-4. A maintainer must check relevance, evidence, ambiguity and retrieval impact. Reject bad suggestions. For an accepted alias, manually edit the appropriate concept in a reviewed PR, add regression coverage and repeat all gates. A valid proposal never authorizes inclusion.
-
-Any future AI transport requires a separate reviewed implementation and explicit approval of provider, model, allowed public input, request digest, data handling, budget and expiry before use. Keep it manual and isolated. Never grant candidate data execution, release or write access. Never reuse experiment approvals.
+Live inference needs its own approval. Independent validation produces a review artifact. A second maintainer can replay the proposal locally and prepare a separate knowledge-update PR. Only merged, reviewed source becomes compiler input. Keep provider credentials, requests and response artifacts out of the repository and npm.
 
 ## Minor release procedure
 
