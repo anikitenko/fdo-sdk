@@ -136,6 +136,15 @@ its covering write finishes; later writes cannot change that result. Failed writ
 are reported by `flush()` and `dispose()`, and a later successful full snapshot can
 recover the store.
 
+Check `store.capabilities?.persistent === true` and `typeof store.flush === "function"`
+before a persistent save. StoreDefault has a resolving flush and retains data only
+in memory. Two same-key JSON saves can share one covering snapshot. Both flush
+promises can resolve even when the earlier value never reached disk. Serialize
+all writes for that key through completion or track the latest intent, as in the
+[knowledge recipe](SDK_KNOWLEDGE.md#confirming-a-save). A failed write can leave
+the new value in memory. Retry the latest desired mutation and await its new
+barrier before confirming it.
+
 `beginShutdown()` stops new mutations synchronously while allowing reads and a
 final flush. `dispose()` also stops mutations immediately, drains writes and
 corruption-backup work, and releases file ownership and its owned logger, even

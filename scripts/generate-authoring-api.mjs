@@ -1,3 +1,4 @@
+import { regularFile } from "./lib/package-path.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -20,7 +21,7 @@ const root = process.cwd();
 const args = parseCliArgs(process.argv.slice(2));
 
 const outPath = path.resolve(root, typeof args.out === "string" ? args.out : "dist/authoring-api.json");
-const schemaSourcePath = path.resolve(root, "scripts/authoring-api.schema.json");
+const schemaSourcePath = regularFile(root, "scripts/authoring-api.schema.json");
 const schemaDestPath = path.resolve(root, "dist/authoring-api.schema.json");
 const tarballPath = typeof args.tarball === "string" ? path.resolve(root, args.tarball) : null;
 const skipExampleCheck = args["skip-example-check"] === true;
@@ -31,7 +32,7 @@ if (!Number.isInteger(maxBytes) || maxBytes < 1024) {
   throw new Error(`Invalid --max-bytes value: ${args["max-bytes"]}`);
 }
 
-const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+const pkg = JSON.parse(fs.readFileSync(regularFile(root, "package.json"), "utf8"));
 const packageName = pkg.name;
 const packageVersion = pkg.version;
 
@@ -709,7 +710,9 @@ const project = new Project({
     strict: true,
   },
 });
-project.addSourceFilesAtPaths("dist/@types/**/*.d.ts");
+for (const file of pkg.files.filter(f => f.endsWith(".d.ts") && f.startsWith("dist/@types/"))) {
+  project.addSourceFileAtPath(regularFile(root, file));
+}
 
 // 3. Build public export lookup across entrypoints.
 const publicTypeToSpecifier = new Map(); // name -> preferred specifier (prefer ./ui for shared UI types? Keep root as canonical, record UI too)
@@ -721,7 +724,7 @@ for (const cfg of ENTRYPOINT_CONFIG) {
     throw new Error(`Missing package.json#exports entry for "${cfg.exportKey}"`);
   }
   const dtsPath = normalizePosixPath(exp.types);
-  const absDts = path.resolve(root, dtsPath);
+  const absDts = regularFile(root, dtsPath);
   if (!fs.existsSync(absDts)) {
     throw new Error(`Declaration file not found for ${cfg.specifier}: ${dtsPath}`);
   }
@@ -740,8 +743,8 @@ for (const cfg of ENTRYPOINT_CONFIG) {
 
 // 4. Verify runtime exports directly from built bundles.
 const runtimeModules = {
-  ".": require(path.resolve(root, normalizePosixPath(pkg.exports["."].require))),
-  "./ui": require(path.resolve(root, normalizePosixPath(pkg.exports["./ui"].require))),
+  ".": require(regularFile(root, normalizePosixPath(pkg.exports["."].require))),
+  "./ui": require(regularFile(root, normalizePosixPath(pkg.exports["./ui"].require))),
 };
 
 // 5. Build typeGraph helper (lazily populates transitive dependencies).
@@ -970,7 +973,7 @@ const exampleProject = new Project({ useInMemoryFileSystem: true });
 const examples = [];
 
 for (const cfg of EXAMPLE_CONFIG) {
-  const absPath = path.resolve(root, cfg.path);
+  const absPath = regularFile(root, cfg.path);
   if (!fs.existsSync(absPath)) {
     throw new Error(`Configured example file does not exist: ${cfg.path}`);
   }

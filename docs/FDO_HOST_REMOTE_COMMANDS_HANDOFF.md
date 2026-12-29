@@ -83,21 +83,29 @@ FDO must configure a writable, host-owned persistent root with `PluginRegistry.c
 
 The revised SDK JSON store still queues writes without making `set()` async, but `flush()` and `dispose()` now reject when the latest queued snapshot could not be written. Failures are also logged to FDO diagnostics. The queue remains usable: a later successful full snapshot clears the write error, and a subsequent flush can succeed. This is a change from 1.8.1, which logged and swallowed write failures. A successful flush confirms the queued atomic write completed; it is not a guarantee against all future disk loss or external modification. Preserve diagnostics rather than exposing raw disk errors/paths to the view.
 
-A save handler must acknowledge only after the public lifecycle barrier:
+A successful barrier covers the revision at the call. A later snapshot may replace its value before the write. Give one backend handler exclusive ownership of this key. Keep the attempt marker outside the handler, scoped to the plugin instance. Acquire the JSON store in synchronous init and pass the retained store to this factory once.
 
 ```typescript
-try {
-  const store = PluginRegistry.useStore("json");
-  store.set("remoteCommands", settings);
-  if (!store.flush) throw new Error("Persistent storage acknowledgement is unsupported.");
-  await store.flush();
-  return { saved: true };
-} catch {
-  return { saved: false, error: "Settings could not be saved. Check storage configuration, grants and FDO diagnostics." };
+function makeSettingsSaver(store: StoreWithLifecycle) {
+  let latest: object | undefined;
+  return async (settings: Record<string, string>) => {
+    if (store.capabilities?.persistent !== true || typeof store.flush !== "function") {
+      return { saved: false, error: "Persistent storage unavailable." };
+    }
+    const attempt = {};
+    latest = attempt;
+    try {
+      store.set("remoteCommands", settings);
+      await store.flush();
+      return latest === attempt ? { saved: true } : { saved: false, superseded: true };
+    } catch {
+      return { saved: false, error: "Settings could not be saved. Check storage configuration, grants and FDO diagnostics." };
+    }
+  };
 }
 ```
 
-The identifiers `settings` and the surrounding handler are supplied by the plugin. Show the rejected-save state explicitly and retain unsaved edits. On older SDKs, a flush acknowledgement can still hide disk failures; do not claim the stronger contract until the host/plugin actually uses this updated build. Host shutdown should await lifecycle completion before terminating the worker, and surface flush failures. The existing registry's synchronous teardown initiates cleanup but does not itself provide an awaitable host shutdown barrier.
+Import the `StoreWithLifecycle` type from the SDK. Validate settings before calling the saver. Ignore stale responses in the UI. On failure retain only the current edits and retry with a fresh mutation and barrier. See [Confirming a save](./SDK_KNOWLEDGE.md#confirming-a-save). Older SDKs may swallow write failures. Hosts should await `PluginRegistry.shutdown()` before terminating the worker and surface any shutdown failure.
 
 ## Acceptance checks in FDO
 

@@ -80,7 +80,7 @@ Store lifecycle hooks are supported:
 - `dispose()`
 - optional capability metadata and migration/version hooks
 
-The public `useStore()` result includes optional lifecycle hooks. JSON `flush()`/`dispose()` reject failed queued writes; a later successful full snapshot allows recovery. Await `flush()` before acknowledging a persistent save. See the [Remote Commands host handoff](./FDO_HOST_REMOTE_COMMANDS_HANDOFF.md) for storage setup and shutdown requirements.
+The public `useStore()` result includes optional lifecycle hooks. JSON `flush()`/`dispose()` reject failed queued writes; a later successful full snapshot allows recovery. Require `store.capabilities?.persistent === true` and a callable flush. A newer snapshot can satisfy an earlier barrier. [Confirm only the current intent](./SDK_KNOWLEDGE.md#confirming-a-save) after its flush succeeds. See the [Remote Commands host handoff](./FDO_HOST_REMOTE_COMMANDS_HANDOFF.md) for storage setup and shutdown requirements.
 
 Runtime permission model:
 

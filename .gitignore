@@ -216,3 +216,12 @@ dist
 
 # Local-only working docs
 docs-local/
+
+# Local knowledge experiments and sealed evaluation evidence
+/artifacts/
+/evaluation/
+/inspection-v1/
+/knowledge/
+/pilot/
+/revision/
+/knowledge-candidates/

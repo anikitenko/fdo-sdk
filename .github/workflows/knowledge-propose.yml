@@ -1,0 +1,76 @@
+name: SDK knowledge proposal (mock only)
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed SDK commit (40 hex digits)
+        required: true
+        type: string
+      digest:
+        description: Reviewed SHA-256 of the bounded mock request
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  propose:
+    if: github.ref == 'refs/heads/main'
+    environment: knowledge-proposals
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/manual/knowledge-proposal.mjs
+            /scripts/knowledge/grammar.json
+            /package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Check revision and input approval for this mock run
+        env:
+          MOCK_APPROVAL: ${{ vars.KNOWLEDGE_MOCK_APPROVAL }}
+          REVIEWED_REVISION: ${{ inputs.revision }}
+          INPUT_DIGEST: ${{ inputs.digest }}
+        run: |
+          node scripts/manual/knowledge-proposal.mjs mock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: knowledge-mock-proposal
+          path: knowledge-candidates/proposal.json
+          if-no-files-found: error
+          retention-days: 7
+
+  validate:
+    needs: propose
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/manual/knowledge-proposal.mjs
+            /scripts/knowledge/grammar.json
+            /package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: knowledge-mock-proposal
+          path: incoming
+      - name: Validate data only
+        run: env -i PATH="$PATH" node scripts/manual/knowledge-proposal.mjs validate incoming/proposal.json
