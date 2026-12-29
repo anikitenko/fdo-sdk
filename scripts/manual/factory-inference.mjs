@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { checkDomainShape, mockDomain } from "../lib/knowledge-domain.mjs";
-import { ledgerFor, makePlan, maxCheckpointBytes, requestProfile, verifyPrefix } from "./factory-plan.mjs";
+import { mockDomain } from "../lib/knowledge-domain.mjs";
+import { ledgerFor, makePlan, maxCheckpointBytes, requestProfile } from "./factory-plan.mjs";
+import { collectReceipt, receiptEntry } from "./factory-receipts.mjs";
+import { collectionContext } from "./factory-repair.mjs";
 import { hash } from "./proposal-contract.mjs";
 
 function mainHead(env) {
@@ -33,19 +35,18 @@ export async function runInference(inputs, env, {
   assert(fs.lstatSync(directory).isDirectory());
   assert(!plan.resume?.blocked.length && totals.requests > 0, "No safe continuation");
   const responses = [...(inputs.checkpoint?.responses ?? [])];
+  const context = collectionContext(inputs, plan);
   const entries = [];
   const diagnosticOnly = plan.mode === "diagnostic";
-  // Separate review data from checkpoint membership. Only an explicitly
-  // shape-checked, metered receipt may supply a candidate to this report.
+  // Diagnostic artifacts contain no candidate fields, including model IDs,
+  // even for successful requests. A pointer contains only trusted schema keys.
   const records = [];
-  function record(index, status, receipt, error) {
+  function record(index, entry, error) {
     const { domain, digest: packetSha256, requestSha256 } = plan.packets[index];
-    const { usage, estimatedMicroUsd } = entries.at(-1);
-    const candidate = receipt?.candidate;
+    const { usage, estimatedMicroUsd, status, textSha256, candidateSha256 } = entry;
     records.push({ domain, packetSha256, requestSha256, status, usage, estimatedMicroUsd,
-      ...(error && { error }),
-      ...(candidate && { candidateSha256: hash(candidate),
-        ...(error?.phase === "authority" ? { withheld: true } : { candidate }) }) });
+      ...(error && { error }), ...(textSha256 && { textSha256, withheld: true }),
+      ...(candidateSha256 && { candidateSha256 }) });
   }
   const write = (name, data) => {
     const bytes = JSON.stringify(data);
@@ -61,7 +62,7 @@ export async function runInference(inputs, env, {
     write("checkpoint", { version: "checkpoint-v1", plan, ledger, responses });
     write("ledger", ledger);
     if (diagnosticOnly || records.length) {
-      const report = { version: "domain-diagnostic-v1", untrusted: true, promotable: false,
+      const report = { version: "domain-diagnostic-v2", untrusted: true, promotable: false,
         runId, revision, mode: plan.mode, planSha256: digest, status, accounting: ledger.accounting,
         ...(failure && { failure }), records };
       write("diagnostic", report);
@@ -72,7 +73,7 @@ export async function runInference(inputs, env, {
   checkpoint();
   let reserved = 0;
   for (let i = responses.length; i < requests.length; i++) {
-    const { domain, digest: packetDigest, body } = requests[i];
+    const { domain, body } = requests[i];
     const packet = plan.packets[i];
     assert(hash(body) === packet.requestSha256 && hash(plan) === digest);
     reserved += packet.boundMicroUsd;
@@ -93,34 +94,29 @@ export async function runInference(inputs, env, {
       usage: null, estimatedMicroUsd: null };
     entries.push(entry);
     checkpoint();
-    let receipt;
     try {
-      const checked = data => checkDomainShape(body.text.format.schema, data);
       const scoped = requestProfile(plan, i);
       const remaining = deadline - now();
       assert(remaining > 0);
       scoped.limits.timeoutMs = Math.min(scoped.limits.timeoutMs, remaining);
       const result = live
-        ? await transport.sendApproved({ ...approval, profile: scoped, body }, env, checked, send, timeout)
-        : { candidate: checked(mockDomain(inputs.packets[i])), usage: null, estimatedMicroUsd: 0 };
-      const { usage, estimatedMicroUsd, candidate } = result;
-      Object.assign(entry, { usage, estimatedMicroUsd });
-      receipt = { domain, digest: packetDigest, candidate, usage, estimatedMicroUsd };
-      const diagnostic = verifyPrefix(inputs, [...responses, receipt], plan.packets).get(domain);
-      if (diagnostic) receipt.quarantine = diagnostic;
+        ? await transport.collectApproved({ ...approval, profile: scoped, body }, env, send, timeout)
+        : { text: JSON.stringify(mockDomain(inputs.packets[i])), usage: null, estimatedMicroUsd: 0 };
+      Object.assign(entry, { usage: result.usage, estimatedMicroUsd: result.estimatedMicroUsd });
+      const receipt = collectReceipt(context, requests[i], result, responses);
+      Object.assign(entry, receiptEntry(receipt));
       responses.push(receipt);
-      Object.assign(entry, { candidateSha256: hash(candidate), status: diagnostic ? "quarantined" : "received" });
-      if (diagnostic || diagnosticOnly)
-        record(i, entry.status, receipt, diagnostic && { phase: "semantic", ...diagnostic });
+      if (receipt.quarantine || diagnosticOnly) record(i, entry, receipt.quarantine);
     } catch (error) {
-      const outcome = ["timeout", "rejected-response", "transport-error", "invalid-domain-claim"].includes(error.message)
+      // No exception resumes collection. Preserve known billing and stop.
+      const outcome = ["timeout", "rejected-response", "transport-error"].includes(error.message)
         ? error.message : "stopped";
-      Object.assign(entry, error.billing, { status: outcome === "invalid-domain-claim" ? "rejected-response" : outcome });
-      if (receipt) record(i, "hard-rejection", receipt, error.hard ??
-        { phase: "domain", code: "validation-error", path: "", evidence: [] });
-      else if (diagnosticOnly) record(i, entry.status, null,
-        { phase: outcome === "rejected-response" ? "response" : "transport", code: error.reason ?? outcome });
-      checkpoint({ domain, reason: error.reason ?? outcome });
+      const reason = ["transport", "invalid-provider-json", "unexpected-model-or-tier", "invalid-or-over-budget-usage",
+        "refusal-or-incomplete", "invalid-or-oversized-candidate"].includes(error.reason) ? error.reason : outcome;
+      if (error.billing) Object.assign(entry, error.billing);
+      entry.status = outcome;
+      if (diagnosticOnly) record(i, entry, { phase: outcome === "rejected-response" ? "response" : "transport", code: reason });
+      checkpoint({ domain, reason });
       throw Error(outcome);
     }
     if (now() >= deadline) {

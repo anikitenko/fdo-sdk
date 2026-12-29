@@ -2,7 +2,8 @@
 // Inventory always comes from the checkout and actual SDK build, never the model.
 import assert from "node:assert/strict";
 import { asciiCompare, sha256Buffer } from "./authoring-api-lib.mjs";
-import { domainSchema, checkDomainShape, forbiddenWords } from "./knowledge-domain.mjs";
+import { domainSchema, DomainShapeError, checkDomainShape } from "./knowledge-domain.mjs";
+import { searchLabel, claimHandle } from "./knowledge-labels.mjs";
 
 import { checkClaim } from "./knowledge-behaviors.mjs";
 import { assertReady, decisionsFor, publicDigest } from "./knowledge-quality.mjs";
@@ -17,37 +18,21 @@ const normalize = value => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 const unique = values => assert(new Set(values).size === values.length, "duplicate reference or id");
 // Only emit structured, validator-owned metadata. Never serialize an
 // exception, assertion diff, source excerpt or arbitrary provider field.
+class ContentRejection extends Error {}
 function fail(reason, path = "", phase = "graph", code = reason.replaceAll(" ", "-")) {
-  throw Object.assign(Error(reason), { hard: { code, path, phase } });
+  throw Object.assign(new ContentRejection(reason), { hard: { code, path, phase } });
 }
 function distinct(seen, value, path, phase) {
   if (seen.has(value)) fail("duplicate reference or id", path, phase);
   seen.add(value);
 }
-function hardDiagnostic(candidate, error) {
-  const hard = error.hard ?? { code: "validation-error", path: "", phase: "domain" };
-  if (!hard.path) return { ...hard, evidence: [] };
-  const [, group, index, field, step] = hard.path.split("/");
-  const claim = candidate[group][index];
-  const row = field === "steps" && step !== undefined ? claim.steps[step] : claim;
-  const references = claim.ruleIds ?? (claim.ruleId ? [claim.ruleId] : []);
-  const evidence = row.evidence ?? claim.steps?.flatMap(s => s.evidence) ??
-    candidate.rules.filter(rule => references.includes(rule.id)).flatMap(rule => rule.evidence);
-  return { ...hard, claimId: claim.id ?? claim.ruleId ?? null, evidence: sorted(new Set(evidence)),
-    ...(row.subject && { subject: row.subject }) };
-}
-// Only explicitly classified semantic failures can continue. Never use the
-// text of an assertion or an unexpected exception as a recovery signal.
+// Only validator-created content errors can be isolated. Unknown exceptions
+// (including broken inventory, schema or validator code) must fail closed.
 class SemanticRejection extends Error {
   constructor(reason, diagnostic) {
     super(reason);
     this.diagnostic = diagnostic;
   }
-}
-const blocked = new Set(forbiddenWords.split(" "));
-function validateText(text, path) {
-  if (text.split(" ").some(w => blocked.has(w)) || /\b(system message|crash proof)\b/.test(text))
-    fail("unsupported guarantee, authority or instruction", path, "authority", "unsafe-label");
 }
 // Discovery terms are untrusted search keys. Actionable groups use only
 // short labels from one typed condition, so a label cannot append a second
@@ -81,21 +66,32 @@ function orderedSteps(steps, claim, path, reject) {
 }
 
 function validateDomain(packet, candidate, names) {
-  try { checkDomainShape(domainSchema(packet), candidate); }
-  catch { fail("malformed schema, symbol or citation outside domain", "", "schema", "invalid-domain-shape"); }
+  const schema = domainSchema(packet);
+  try { checkDomainShape(schema, candidate); }
+  catch (error) {
+    if (!(error instanceof DomainShapeError)) throw error;
+    fail(error.message, error.path, "schema", "invalid-domain-shape");
+  }
   const { concepts, rules, recipes, abstentions, aliases, observations, compositions } = candidate;
-  // Review retention must never expose an unsafe label just because an
-  // earlier graph or evidence check also fails.
+  const conditions = schema.$defs.when.enum;
+  function validateText(text, path, group) {
+    if (!searchLabel(text, packet, group))
+      fail("outside search label grammar", path, "label", "unsupported-label");
+  }
   for (const [group, rows] of Object.entries({ concepts, aliases })) {
     for (const [i, row] of rows.entries())
-      row.terms.forEach((term, j) => validateText(term, `/${group}/${i}/terms/${j}`));
+      row.terms.forEach((term, j) => validateText(term, `/${group}/${i}/terms/${j}`, group));
   }
   for (const [group, rows] of Object.entries({ recipes, observations, compositions }))
-    rows.forEach((row, i) => validateText(row.intent, `/${group}/${i}/intent`));
+    rows.forEach((row, i) => validateText(row.intent, `/${group}/${i}/intent`, group));
   if (!concepts.length && !abstentions.length) fail("silent empty response");
   const claimIds = new Set();
   for (const [group, records] of Object.entries({ concepts, rules, recipes, observations, compositions }))
-    for (const [i, row] of records.entries()) distinct(claimIds, row.id, `/${group}/${i}/id`);
+    for (const [i, row] of records.entries()) {
+      const pointer = `/${group}/${i}/id`;
+      if (!claimHandle(row.id, packet, conditions)) fail("invalid claim handle", pointer, "label", "unsupported-label");
+      distinct(claimIds, row.id, pointer);
+    }
   // Keep the first semantic diagnostic while hard validation continues.
   let rejection;
   function reject(reason, code, claim, path, detail = {}) {
@@ -267,8 +263,8 @@ function validateDomain(packet, candidate, names) {
 }
 
 // Collision rejection is atomic per domain. Never silently resolve competing
-// guidance by response order. All conflicts prevent promotion of the run.
-export function mergeDomains(facts, domains) {
+// guidance by response order. A conflict requires repair or explicit exclusion.
+export function mergeDomains(facts, domains, exclusions = []) {
   const data = emptyData();
   const rejected = [], discoveries = [];
   const coverage = { analyzed: 0, indexedDomains: 0, actionableDomains: 0, abstained: 0, gaps: [], domains: [] };
@@ -292,12 +288,19 @@ export function mergeDomains(facts, domains) {
       omittedSamples: packet.omittedSamples ?? 0, publicSymbols: packet.symbols.length,
       missingEvidence: ["source", "test", "example"].filter(kind => !packet.evidence.some(e => e.kind === kind)) };
     coverage.domains.push(result);
+    if (exclusions.some(e => e.domain === domain && e.digest === packet.digest)) {
+      assert(!rows.length, "Excluded domain in approved data");
+      result.status = "excluded";
+      coverage.gaps.push({ domain, symbolIds: packet.symbols.map(s => s.id) });
+      continue;
+    }
     let supported = [];
     try {
       if (rows.length !== 1) fail(rows.length ? "duplicate domain" : "missing response");
       const [row] = rows;
       if (row.digest !== packet.digest) fail("stale evidence packet");
       coverage.analyzed++;
+      if (row.quarantine) throw new SemanticRejection(row.quarantine.code, row.quarantine);
       const part = validateDomain(packet, row.candidate, names);
       const phrases = new Set(), recipeNames = new Set();
       for (const [i, c] of part.concepts.entries()) for (const [j, term] of c.terms.entries()) {
@@ -318,7 +321,7 @@ export function mergeDomains(facts, domains) {
         decisions.set(key, rule.relation);
       }
       for (const src of part.sources) {
-        if (sources.has(src.id) && fingerprint(sources.get(src.id)) !== fingerprint(src)) fail("conflicting evidence identity", "", "merge");
+        assert(!sources.has(src.id) || fingerprint(sources.get(src.id)) === fingerprint(src), "Conflicting SDK evidence identity");
       }
       // Only quarantine after collision checks, before mutating shared state.
       if (part.rejection) throw part.rejection;
@@ -341,8 +344,9 @@ export function mergeDomains(facts, domains) {
       if (error instanceof SemanticRejection) {
         result.status = "quarantined";
         rejected.push({ domain, reason: error.message, diagnostic: error.diagnostic });
-      } else rejected.push({ domain, reason: error.message,
-        ...(rows.length === 1 && { hard: hardDiagnostic(rows[0].candidate, error) }) });
+      } else if (error instanceof ContentRejection) {
+        rejected.push({ domain, reason: error.message, hard: error.hard });
+      } else throw error;
     }
     const uncovered = packet.symbols.map(s => s.id).filter(id => !supported.includes(id));
     if (uncovered.length) coverage.gaps.push({ domain, symbolIds: uncovered });
@@ -383,7 +387,8 @@ export function seal(snapshot, origin, candidateSha256, decisionsSha256) {
 
 export function verifySource(source) {
   if (source.status === "not_generated") return assert.deepEqual(source, emptySource);
-  exactKeys(source, "schemaVersion status sourceSha256 contractSha256 domains decisions approval");
+  exactKeys(source, "schemaVersion status sourceSha256 contractSha256 domains decisions approval" +
+    (source.exclusions ? " exclusions reviewSha256" : ""));
   assert(source.schemaVersion === emptySource.schemaVersion && source.status === "approved");
   assert(hex.test(source.sourceSha256) && hex.test(source.contractSha256));
   const { approval, ...snapshot } = source;
@@ -397,8 +402,20 @@ export function verifySource(source) {
   const expected = seal(snapshot, approval.origin, approval.candidateSha256, approval.decisionsSha256);
   assert(hex.test(approval.candidateSha256) && approval.snapshotSha256 === expected.approval.snapshotSha256, "altered snapshot");
   assert(Array.isArray(source.domains) && source.domains.length > 0 && source.domains.length <= 128);
-  unique(source.domains.map(d => d.domain));
-  assert(source.domains.some(d => fingerprint(d.origin) === fingerprint(approval.origin)), "unknown origin");
+  if (source.exclusions) {
+    assert(Array.isArray(source.exclusions) && source.exclusions.length);
+    for (const row of source.exclusions) {
+      exactKeys(row, "domain digest receiptSha256 origin decision");
+      checkOrigin(row.origin);
+      assert(row.decision === "exclude" && hex.test(row.digest) && hex.test(row.receiptSha256));
+    }
+    assert.equal(source.reviewSha256, fingerprint({ candidateSha256: approval.candidateSha256,
+      decisions: source.decisions, exclusions: source.exclusions }), "altered exclusion decisions");
+  }
+  const reviewed = [...source.domains, ...(source.exclusions ?? [])];
+  assert(reviewed.length <= 128);
+  unique(reviewed.map(d => d.domain));
+  assert(reviewed.some(d => fingerprint(d.origin) === fingerprint(approval.origin)), "unknown origin");
   for (const row of source.domains) {
     exactKeys(row, "domain digest origin candidate");
     assert(hex.test(row.digest) && row.domain === row.candidate.domain);
@@ -421,7 +438,11 @@ export function publishedData(source, facts) {
   if (source.status === "not_generated") return absent("not_generated");
   if (source.sourceSha256 !== facts.sourceSha256 || source.contractSha256 !== facts.contractSha256)
     return absent("stale");
-  const { rejected, data } = mergeDomains(facts, source.domains);
+  // Keep the full inventory for canonical name resolution. Only explicitly
+  // excluded, unchanged packet identities may be absent from the graph.
+  const exclusions = source.exclusions ?? [];
+  assert(exclusions.every(e => facts.packets.some(p => p.domain === e.domain && p.digest === e.digest)));
+  const { rejected, data } = mergeDomains(facts, source.domains, exclusions);
   assert(!rejected.length && data.concepts.length, "incomplete or invalid approved snapshot");
   assert.deepEqual(source.decisions, decisionsFor(data, "accept"), "stale claim approvals");
   const guide = { status: "generated", snapshot: { sourceSha256: facts.sourceSha256,

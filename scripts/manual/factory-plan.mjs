@@ -1,7 +1,8 @@
 // This path is also loaded on a fresh runner without dependencies or SDK code.
 import assert from "node:assert/strict";
 import { domainInstructions, domainSchema } from "../lib/knowledge-domain.mjs";
-import { mergeDomains } from "../lib/knowledge-snapshot.mjs";
+import { receiptEntry, verifyReceipts } from "./factory-receipts.mjs";
+import { collectionContext, repairDecision } from "./factory-repair.mjs";
 import { cost, endpoint, hash, limits, meter, responseBody } from "./proposal-contract.mjs";
 
 const bounds = Object.freeze({
@@ -35,6 +36,9 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
   assert.match(revision, /^[a-f0-9]{40}$/);
   assert.match(runId, /^[1-9]\d{0,19}$/);
   const diagnostic = mode === "diagnostic";
+  const { repair } = inputs;
+  assert(!repair || (!inputs.checkpoint && !diagnostic));
+  assert(repair || !env.DECISIONS_SHA, "Unexpected repair decision");
   assert(diagnostic || mode === "full" || mode === "incremental");
   const { sourceSha256, contractSha256, previousSha256 } = inputs;
   const profile = pricing(env, now);
@@ -51,7 +55,23 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
   assert(packets.length <= profile.limits.maxRequests);
   assert.equal(new Set(packets.map(p => p.domain)).size, packets.length);
   const resume = inputs.checkpoint ? auditCheckpoint(inputs, env, profile, depth) : null;
-  if (!resume) assert(!env.SOURCE_RUN && !env.APPROVE_DIGEST, "Missing approved checkpoint");
+  if (repair) {
+    const { candidateSha256, plan, responses, decisionsSha256 } = repair;
+    assert.deepEqual(repair, { candidateSha256, plan, responses, decisionsSha256 });
+    assert.match(candidateSha256, /^[a-f0-9]{64}$/);
+    assert(profile.mode === "live" && plan.profile.mode === "live" && profile.model === plan.profile.model);
+    assert(plan.mode === mode && plan.revision === revision && plan.runId === env.SOURCE_RUN);
+    assert(candidateSha256 === env.APPROVE_DIGEST && decisionsSha256 === env.DECISIONS_SHA);
+    assert(responses.length === plan.packets.length && plan.totals.requests > 0);
+    replayPlan(inputs, plan, responses, depth + 1);
+    assertNewRun(plan, runId);
+    verifyReceipts(collectionContext(inputs, plan), responses, plan, requestProfile);
+    const selection = repairDecision(inputs, repair, "repair");
+    assert(selection.domains.length && hash(selection) === decisionsSha256, "Missing exact repair decision");
+    packets = packets.filter(p => selection.domains.some(d => d.domain === p.domain));
+  } else if (resume) {
+    packets = packets.filter(p => resume.plan.packets.some(d => d.domain === p.domain));
+  } else assert(!env.SOURCE_RUN && !env.APPROVE_DIGEST, "Missing approved checkpoint");
   const offset = resume ? resume.reused + resume.blocked.length : 0;
   const totals = { requests: packets.length - offset, inputTokens: 0, outputTokens: 0, boundMicroUsd: 0 };
   const requests = [];
@@ -78,9 +98,11 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
     return { domain, digest, disposition, requestSha256, bytes, inputTokens, outputTokens, boundMicroUsd };
   });
   assert(totals.boundMicroUsd <= profile.maxMicroUsd, "Run exceeds approved ceiling");
-  const plan = { version: "factory-v3", revision, runId, mode, profile, endpoint,
+  const plan = { version: "factory-v4", revision, runId, mode, profile, endpoint,
     sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume,
-    ...(diagnostic && { inventorySha256: hash(inputs.packets) }) };
+    inventorySha256: hash([inputs.packets, inputs.retained]), ...(repair && { repair }) };
+  assert(Buffer.byteLength(JSON.stringify(plan)) <= maxCheckpointBytes - packets.length * (bounds.candidateBytes + 1024),
+    "Insufficient checkpoint capacity");
   return { plan, requests };
 }
 
@@ -94,25 +116,8 @@ export function requestProfile(plan, index) {
 
 export const maxCheckpointBytes = 5 * 1024 * 1024;
 
-// Recompute semantic disposition from the SDK. Never accept a provider or
-// checkpoint assertion that a domain passed or belongs in quarantine.
-export function verifyPrefix(inputs, responses, slots = inputs.packets) {
-  for (const [i, row] of responses.entries()) {
-    const packet = slots[i];
-    assert(packet && row.domain === packet.domain && row.digest === packet.digest, "Invalid response slot");
-  }
-  const { rejected } = mergeDomains(inputs, responses);
-  const domains = new Set(responses.map(r => r.domain));
-  const quarantine = new Map();
-  for (const failure of rejected) {
-    if (!domains.has(failure.domain)) continue;
-    if (!failure.diagnostic) {
-      const hard = failure.hard ?? { phase: "domain", code: "invalid-domain-claim", path: "", evidence: [] };
-      throw Object.assign(Error("invalid-domain-claim"), { reason: hard.code, hard });
-    }
-    quarantine.set(failure.domain, failure.diagnostic);
-  }
-  return quarantine;
+function assertNewRun(plan, runId) {
+  for (let p = plan; p; p = p.resume?.plan ?? p.repair?.plan) assert(p.runId !== runId);
 }
 
 export function account(plan, entries) {
@@ -145,11 +150,13 @@ export function ledgerFor(plan, entries, status, failure) {
 // No response payloads are duplicated in a continuation plan. Reconstruct its
 // exact checkpoint from the immutable report and the shared response prefix.
 export function replayPlan(inputs, plan, responses, depth = 0) {
-  const { profile, revision, runId, mode, resume } = plan;
+  const { profile, revision, runId, mode, resume, repair } = plan;
   const live = profile.mode === "live";
   const env = { REVIEWED_REVISION: revision, GITHUB_RUN_ID: runId, GENERATION: mode, MODE: profile.mode };
   if (live) Object.assign(env, { MODEL: profile.model, EXPIRES: String(profile.expires),
     RATE: [profile.inputNanoUsd, profile.outputNanoUsd, profile.maxMicroUsd].join(",") });
+  if (repair) Object.assign(env, { SOURCE_RUN: repair.plan.runId, APPROVE_DIGEST: repair.candidateSha256,
+    DECISIONS_SHA: repair.decisionsSha256 });
   let checkpoint;
   if (resume) {
     assert(!resume.blocked.length);
@@ -159,7 +166,7 @@ export function replayPlan(inputs, plan, responses, depth = 0) {
       responses: responses.slice(0, resume.reused) };
   }
   // Spending deadlines do not expire offline replay.
-  const rebuilt = makePlan({ ...inputs, checkpoint }, env, live ? profile.expires * 1000 - 1 : 0, depth);
+  const rebuilt = makePlan({ ...inputs, checkpoint, repair }, env, live ? profile.expires * 1000 - 1 : 0, depth);
   assert.deepEqual(rebuilt.plan, plan);
   return rebuilt;
 }
@@ -173,7 +180,7 @@ function auditCheckpoint(inputs, env, profile, depth) {
   assert(plan.profile.mode === "live" && profile.mode === "live" && profile.model === plan.profile.model);
   assert(plan.revision === env.REVIEWED_REVISION && plan.mode === env.GENERATION);
   const rebuilt = replayPlan(inputs, plan, responses, depth + 1);
-  for (let prior = plan; prior; prior = prior.resume?.plan) assert(prior.runId !== env.GITHUB_RUN_ID);
+  assertNewRun(plan, env.GITHUB_RUN_ID);
   const start = plan.resume?.reused ?? 0;
   const { entries, failure } = ledger;
   assert(Array.isArray(entries) && entries.length <= plan.totals.requests);
@@ -186,10 +193,10 @@ function auditCheckpoint(inputs, env, profile, depth) {
     assert.match(failure.reason, /^[a-zA-Z -]{1,64}$/);
   }
   const blocked = [];
-  const quarantine = verifyPrefix(inputs, responses);
+  verifyReceipts(collectionContext(inputs, plan), responses, plan, requestProfile);
   for (const [i, entry] of entries.entries()) {
     const index = start + i;
-    const { domain, requestSha256, digest } = plan.packets[index];
+    const { domain, requestSha256 } = plan.packets[index];
     if (i === completed) {
       // No receipt means no replay, even on a 429 or a connection error.
       assert(["attempted", "transport-error", "rejected-response", "timeout", "stopped"].includes(entry.status));
@@ -206,13 +213,9 @@ function auditCheckpoint(inputs, env, profile, depth) {
       blocked.push(domain);
       continue;
     }
-    const { candidate, usage } = responses[index];
-    assert(Buffer.byteLength(JSON.stringify(candidate)) <= plan.profile.limits.candidateBytes);
-    const billed = meter(requestProfile(plan, index), usage);
-    const diagnostic = quarantine.get(domain);
-    assert.deepEqual(responses[index], { domain, digest, candidate, ...billed,
-      ...(diagnostic && { quarantine: diagnostic }) });
-    assert.deepEqual(entry, { domain, requestSha256, status: diagnostic ? "quarantined" : "received", ...billed, candidateSha256: hash(candidate) });
+    const row = responses[index];
+    const billed = meter(requestProfile(plan, index), row.usage);
+    assert.deepEqual(entry, { domain, requestSha256, ...receiptEntry(row), ...billed });
     assert(hash(rebuilt.requests[index].body) === requestSha256);
   }
   assert.deepEqual(ledger, ledgerFor(plan, entries, "incomplete", failure));

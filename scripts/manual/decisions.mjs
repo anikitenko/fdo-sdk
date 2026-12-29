@@ -1,24 +1,43 @@
-// Offline review helper. It emits pending records or checks the decisions
-// supplied by the maintainer. There is no automatic acceptance mode.
+// Offline only. No automatic acceptance or repair mode. The maintainer
+// supplies a separate decision file. Never rewrite the original candidate.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { decisionsFor, decisionHash, qualityOf } from "../lib/knowledge-quality.mjs";
-import { sha256Buffer } from "../lib/authoring-api-lib.mjs";
+import { qualityOf } from "../lib/knowledge-quality.mjs";
+import { acceptanceDecision, generationInputs } from "./review.mjs";
+import { repairDecision } from "./factory-repair.mjs";
+import { candidateBytes, replayCandidate } from "./factory-validate.mjs";
+import { hash } from "./proposal-contract.mjs";
 
-const [file, decisions, ...extra] = process.argv.slice(2);
-assert(file && !extra.length && fs.statSync(file).size <= 16 * 1024 * 1024);
-const raw = fs.readFileSync(file);
-const candidateSha256 = sha256Buffer(raw);
-const { report } = JSON.parse(raw);
-assert.equal(report.status, "unapproved");
-const data = report.preview;
-assert(qualityOf(data).ready, "Insufficient coverage for promotion");
-if (!decisions) {
-  console.log(JSON.stringify({ candidateSha256, decisions: decisionsFor(data) }, null, 2));
-} else {
-  assert(fs.statSync(decisions).size <= 1024 * 1024);
-  const reviewed = JSON.parse(fs.readFileSync(decisions));
-  assert.deepEqual(reviewed, { candidateSha256, decisions: decisionsFor(data, "accept") },
-    "Every exact claim requires a positive review. Reject the snapshot if any claim is unsupported.");
-  console.log(decisionHash(data, candidateSha256));
+try {
+  const args = process.argv.slice(2);
+  const repair = args[0] === "--repair";
+  if (repair) args.shift();
+  const [file, decisions, ...extra] = args;
+  assert(file && !extra.length && fs.statSync(file).size <= candidateBytes);
+  const raw = fs.readFileSync(file);
+  const parsed = JSON.parse(raw);
+  const { plan } = parsed;
+  const candidateSha256 = hash(parsed);
+  const artifact = replayCandidate(raw, { APPROVE_DIGEST: candidateSha256,
+    REVIEWED_REVISION: plan.revision, SOURCE_RUN: plan.runId });
+  let expected;
+  if (repair) {
+    const selection = repairDecision(generationInputs(plan.mode), { ...artifact, candidateSha256 },
+      decisions ? "repair" : "pending");
+    assert(selection.domains.length, "No affected domains");
+    expected = selection;
+  } else {
+    assert(qualityOf(artifact.report.preview).ready, "Insufficient coverage for promotion");
+    expected = acceptanceDecision(artifact, Boolean(decisions));
+  }
+  if (!decisions) console.log(JSON.stringify(expected, null, 2));
+  else {
+    assert(fs.statSync(decisions).size <= 1024 * 1024);
+    const reviewed = JSON.parse(fs.readFileSync(decisions));
+    assert.deepEqual(reviewed, expected, "Every claim, exclusion or repair requires an exact decision.");
+    console.log(hash(expected));
+  }
+} catch {
+  console.error("Decision rejected. Check the original artifact, required coverage and every decision.");
+  process.exitCode = 1;
 }

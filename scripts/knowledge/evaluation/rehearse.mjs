@@ -45,14 +45,14 @@ function unpack(dir, archive) {
   return { installed, load };
 }
 
-export function rehearsalArchive(dir) {
+export function rehearsalArchive(dir, source) {
   const copy = path.join(dir, "package");
   const manifest = JSON.parse(fs.readFileSync(regularFile(root, "package.json")));
   for (const file of ["package.json", "README.md", "LICENSE.md", ...manifest.files]) {
     fs.cpSync(regularFile(root, file), path.join(copy, file));
   }
   fs.symlinkSync(path.join(root, "node_modules"), path.join(copy, "node_modules"), "dir");
-  const generated = compileKnowledge(copy, rehearsalSource(copy));
+  const generated = compileKnowledge(copy, source ?? rehearsalSource(copy));
   for (const [name, bytes] of Object.entries(generated)) fs.writeFileSync(path.join(copy, "dist", name), bytes);
   const [pack] = JSON.parse(execFileSync("npm", ["pack", "--offline", "--ignore-scripts", "--json",
     "--pack-destination", dir], { cwd: copy, env: env(dir), timeout: 30000 }));

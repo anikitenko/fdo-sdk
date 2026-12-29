@@ -23,7 +23,7 @@ const rows = () => facts.packets.map(p => ({ domain: p.domain, digest: p.digest,
 const decision = artifact => ({ APPROVE_DIGEST: fingerprint(artifact), SOURCE_RUN: "42", REVIEWED_REVISION: plan.revision });
 const make = responses => ({ plan, responses, report: reviewSnapshot(facts, emptySource, plan, responses) });
 
-test("all responses and a single vacuous concept cannot authorize a bootstrap", () => {
+test("all responses and a single name-only concept cannot authorize a bootstrap", () => {
   const responses = rows();
   for (const [i, { candidate: c }] of responses.entries()) {
     const packet = facts.packets[i];
@@ -31,7 +31,7 @@ test("all responses and a single vacuous concept cannot authorize a bootstrap", 
     if (packet.domain === "plugin-registration") {
       const id = "sym:.:PluginRegistry";
       const evidence = packet.evidence.find(e => e.kind === "declaration" && e.symbolIds.includes(id));
-      c.concepts.push({ id: "one", terms: ["the"], symbolIds: [id], relatedSymbolIds: [], evidence: [evidence.id] });
+      c.concepts.push({ id: "one", terms: ["plugin registry"], symbolIds: [id], relatedSymbolIds: [], evidence: [evidence.id] });
     } else c.abstentions.push({ reason: "ambiguous", symbolIds: packet.symbols.map(s => s.id) });
   }
   const artifact = make(responses);
@@ -180,7 +180,7 @@ test("coverage is a reviewable minimum, every missing behavior or workflow block
       // Retain a valid search label after dropping the record it used.
       if (candidate.rules.length) {
         const { when, scope } = candidate.rules[0];
-        candidate.concepts[0].terms = [scope + " " + when.replaceAll("-", " ").split(" ").slice(0, 4).join(" ")];
+        candidate.concepts[0].terms = [scope + " " + when.split("-").at(-1)];
       }
     }
     const inadequate = make(responses);

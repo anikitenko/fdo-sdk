@@ -27,7 +27,7 @@ function promote(env) {
   fs.writeFileSync(scratch, next, { flag: "wx", mode: 0o600 });
   fs.renameSync(scratch, destination);
   console.log(JSON.stringify({ candidateSha256: env.APPROVE_DIGEST, fileSha256: sha256Buffer(next),
-    decisionsSha256: env.DECISIONS_SHA, accepted: source.decisions.length, rejected: 0,
+    decisionsSha256: env.DECISIONS_SHA, accepted: source.decisions.length, excludedDomains: source.exclusions?.length ?? 0,
     policy: artifact.report.quality.policy, readyForSnapshotPR: true }));
 }
 
