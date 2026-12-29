@@ -85,9 +85,10 @@ export async function runInference(inputs, env, {
       const { usage, estimatedMicroUsd, candidate } = result;
       Object.assign(entry, { usage, estimatedMicroUsd });
       const row = { domain, digest: packetDigest, candidate, usage, estimatedMicroUsd };
-      verifyPrefix(inputs, [...responses, row]);
+      const diagnostic = verifyPrefix(inputs, [...responses, row]).get(domain);
+      if (diagnostic) row.quarantine = diagnostic;
       responses.push(row);
-      Object.assign(entry, { candidateSha256: hash(candidate), status: "received" });
+      Object.assign(entry, { candidateSha256: hash(candidate), status: diagnostic ? "quarantined" : "received" });
     } catch (error) {
       const outcome = ["timeout", "rejected-response", "transport-error", "invalid-domain-claim"].includes(error.message)
         ? error.message : "stopped";

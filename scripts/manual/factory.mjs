@@ -67,9 +67,10 @@ async function main() {
     const candidate = candidateFor(inputs, plan, responses);
     const candidateSha256 = hash(candidate);
     save("candidate.json", candidate);
-    const { status, coverage, counts, executionComplete, mechanicallyValid, quality } = candidate.report;
+    const { status, coverage, counts, executionComplete, mechanicallyValid, semanticallyValid, quality } = candidate.report;
     console.log(JSON.stringify({ candidateSha256, status, accounting: candidate.accounting,
-      executionComplete, mechanicallyValid, coverageGaps: quality.gaps, releaseReady: false,
+      executionComplete, mechanicallyValid, semanticallyValid, quarantinedDomains: candidate.responses.filter(r => r.quarantine).length,
+      essentialCoverage: quality.ready, coverageGaps: quality.gaps, releaseReady: false,
       analyzed: coverage.analyzed, total: coverage.total, abstained: coverage.abstained,
       indexedDomains: coverage.indexedDomains, actionableDomains: coverage.actionableDomains, counts }));
     if (status !== "unapproved") process.exitCode = 1;

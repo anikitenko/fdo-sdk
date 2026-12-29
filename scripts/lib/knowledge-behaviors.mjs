@@ -84,21 +84,28 @@ export function optionsFor(packet) {
   return available;
 }
 
-export function checkClaim(claim, packet, recipe) {
+export function checkClaim(claim, packet, recipe, reject) {
   const { subject, evidence } = claim;
   if (claim.when === illustration.when) {
-    for (const k of fields) if (k !== "relation" || !recipe)
-      assert.equal(claim[k], illustration[k], "example cannot assert an outcome");
+    for (const k of fields) {
+      if (k === "relation" && recipe) continue;
+      if (claim[k] !== illustration[k]) reject("example cannot assert an outcome", "unsupported-example", k);
+    }
     assert(evidence.length === 1 && packet.evidence.some(e => e.kind === "example" &&
       e.id === evidence[0] && e.symbolIds.includes(subject)), "unrelated example");
     return;
   }
   const expected = optionsFor(packet).find(q => q.when === claim.when && q.subject === subject);
   assert(expected, "missing scoped implementation or executable witness");
-  for (const k of fields) if (k !== "relation" || !recipe)
-    assert.equal(claim[k], expected[k], "contradictory " + k + " for " + expected.when);
+  for (const k of fields) {
+    if ((k === "relation" && recipe) || claim[k] === expected[k]) continue;
+    const reason = "contradictory " + k + " for " + expected.when;
+    // Wrong scope or operation identity remains a hard boundary.
+    if (k !== "outcome" && k !== "relation") throw Error(reason);
+    reject(reason, "contradictory-field", k, expected[k]);
+  }
   assert.deepEqual([...evidence].sort(), expected.evidence, "wrong evidence for " + expected.when);
-  assert(!(recipe && expected.relation === "avoid"), "contradictory prohibited recipe step");
+  if (recipe && expected.relation === "avoid") reject("contradictory prohibited recipe step", "prohibited-step", "when");
 }
 
 export function typedQuestion(row) {

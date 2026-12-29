@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { checkDomainShape } from "../lib/knowledge-domain.mjs";
-import { replayPlan, requestProfile } from "./factory-plan.mjs";
+import { replayPlan, requestProfile, verifyPrefix } from "./factory-plan.mjs";
 import { hash, meter } from "./proposal-contract.mjs";
 import { generationInputs, review } from "./review.mjs";
 
@@ -16,6 +16,7 @@ export function candidateFor(inputs, plan, responses) {
   const rebuilt = replayPlan(inputs, plan, responses);
   assert(plan.totals.requests > 0 && !plan.resume?.blocked.length);
   assert(Array.isArray(responses) && responses.length === rebuilt.requests.length);
+  const quarantine = verifyPrefix(inputs, responses);
   const ajv = new Ajv2020({ strict: true });
   const accounting = { requests: 0, inputTokens: 0, outputTokens: 0, estimatedMicroUsd: 0,
     reservedInputTokens: 0, reservedOutputTokens: 0, reservedMicroUsd: 0 };
@@ -26,7 +27,9 @@ export function candidateFor(inputs, plan, responses) {
     checkDomainShape(body.text.format.schema, candidate);
     assert(ajv.validate(body.text.format.schema, candidate), "Invalid domain schema or data");
     const billed = live ? meter(requestProfile(plan, i), usage) : { usage: null, estimatedMicroUsd: 0 };
-    assert.deepEqual(responses[i], { domain, digest, candidate, ...billed });
+    const diagnostic = quarantine.get(domain);
+    assert.deepEqual(responses[i], { domain, digest, candidate, ...billed,
+      ...(diagnostic && { quarantine: diagnostic }) });
     if (live) {
       accounting.requests++;
       accounting.inputTokens += billed.usage.input_tokens;
@@ -40,6 +43,8 @@ export function candidateFor(inputs, plan, responses) {
   const previousSpend = responses.slice(0, plan.resume?.reused ?? 0).reduce((n, r) => n + r.estimatedMicroUsd, 0);
   assert(accounting.estimatedMicroUsd - previousSpend <= plan.totals.boundMicroUsd);
   const report = review(plan, responses);
+  for (const [domain, diagnostic] of quarantine)
+    assert.deepEqual(report.rejected.find(r => r.domain === domain)?.diagnostic, diagnostic);
   const artifact = { plan, responses, report, accounting };
   assert(Buffer.byteLength(JSON.stringify(artifact)) <= candidateBytes);
   return artifact;

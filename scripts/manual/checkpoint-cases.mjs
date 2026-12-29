@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { load as yaml } from "js-yaml";
 import { mockDomain } from "../lib/knowledge-domain.mjs";
 import { hash } from "./proposal-contract.mjs";
-import { generationInputs } from "./review.mjs";
+import { generationInputs, approveSnapshot } from "./review.mjs";
 import { makePlan } from "./factory-plan.mjs";
 import { runInference } from "./factory-inference.mjs";
 import { candidateFor, validateCandidate } from "./factory-validate.mjs";
@@ -52,6 +52,7 @@ function session(t, options = {}) {
       const candidate = mockDomain(packet);
       if (options.alias && packet.domain === "storage")
         candidate.aliases.push({ ruleId: "json-successful-write", terms: ["pending disk writes", "write acknowledgement"] });
+      options.edit?.(candidate, packet);
       if (options.badFirst && calls.length === 1) candidate.concepts.push(candidate.concepts[0]);
       const data = {
         object: "response", model: body.model, service_tier: "default", status: "completed",
@@ -234,4 +235,136 @@ test("a valid new label is retained for review and does not terminate the next r
   assert.equal(attempt.calls.length, 2);
   assert.equal(responses[0].candidate.aliases.length, 1);
   assert.equal(attempt.checkpoint().responses.length, 2);
+});
+
+// Synthetic conflict only. The original provider claim was not retained.
+const browser = current.packets[0];
+const launch = "sym:.:launchAIBrowserSession";
+const declaration = browser.evidence.find(e => e.kind === "declaration" && e.symbolIds.includes(launch));
+function contradict(candidate) {
+  if (candidate.domain !== browser.domain) return;
+  candidate.concepts = [{ id: "launch", terms: ["browser launch"], symbolIds: [launch],
+    relatedSymbolIds: [], evidence: [declaration.id] }];
+  candidate.abstentions = [{ reason: "ambiguous", symbolIds: [launch] }];
+}
+
+test("synthetic browser contradiction is quarantined, accounted and excluded after full execution", async t => {
+  assert.equal(browser.domain, "ai-browser-sessions");
+  assert(browser.evidence.some(e => e.path === "src/utils/aiBrowserSessions.ts" && e.symbolIds.includes(launch)));
+  const attempt = session(t, { edit: contradict });
+  const { plan, responses } = await attempt.run(current);
+  assert.deepEqual(attempt.calls, current.packets.map(p => p.domain));
+  const expected = mockDomain(browser);
+  contradict(expected);
+  const diagnostic = { code: "contradictory-abstention", claimId: "launch", path: "/concepts/0/symbolIds/0",
+    conflictingPath: "/abstentions/0/symbolIds/0", subject: launch, evidence: [declaration.id] };
+  assert.deepEqual(responses[0].candidate, expected);
+  assert.deepEqual(responses[0].quarantine, diagnostic);
+  assert(responses.slice(1).every(row => !row.quarantine));
+  const { ledger } = attempt.checkpoint();
+  assert.equal(ledger.entries[0].status, "quarantined");
+  assert.equal(ledger.entries[0].candidateSha256, hash(expected));
+  assert.equal(ledger.accounting.reported, plan.totals.requests);
+  assert.equal(ledger.accounting.reservedMicroUsd, plan.totals.boundMicroUsd);
+  assert.deepEqual(ledger.pending, []);
+  const artifact = candidateFor(current, plan, responses);
+  const { report, accounting } = artifact;
+  assert.equal(accounting.estimatedMicroUsd, responses.length * 425);
+  assert.equal(report.executionComplete, true);
+  assert.equal(report.semanticallyValid, false);
+  assert.equal(report.status, "quarantined");
+  assert.equal(report.quality.ready, true);
+  assert.equal(report.releaseReady, false);
+  assert.deepEqual(report.rejected[0].diagnostic, diagnostic);
+  assert.equal(report.domains.length, responses.length - 1);
+  assert(report.coverage.gaps.some(g => g.domain === browser.domain && g.symbolIds.includes(launch)));
+  assert(!report.preview.concepts.some(c => c.domain === browser.domain));
+  const bytes = Buffer.from(JSON.stringify(artifact));
+  assert.deepEqual(JSON.parse(bytes).responses[0].candidate, expected);
+  assert.doesNotMatch(bytes.toString(), /synthetic-checkpoint-only|never-log|Authorization/);
+  const env = { SOURCE_RUN: plan.runId, REVIEWED_REVISION: revision, APPROVE_DIGEST: hash(artifact) };
+  assert.throws(() => approveSnapshot(artifact, env));
+  assert.throws(() => validateCandidate(bytes, env));
+  delete responses[0].quarantine;
+  assert.throws(() => candidateFor(current, plan, responses));
+});
+
+test("quarantine survives expiry, exact replay and separately approved unsent suffix", async t => {
+  const first = session(t, { edit: contradict });
+  await assert.rejects(first.run(short, approve(short), {
+    now: () => first.calls.length ? now + 3600001 : now,
+  }), /Expired/);
+  const saved = first.checkpoint();
+  assert.equal(saved.responses.length, 1);
+  assert.equal(saved.ledger.accounting.estimatedMicroUsd, 425);
+  assert.equal(saved.ledger.entries[0].status, "quarantined");
+  for (const change of [
+    c => delete c.responses[0].quarantine,
+    c => c.responses[0].quarantine.path = "/rules/1",
+    c => c.ledger.entries[0].status = "received",
+    c => c.responses[0].candidate.abstentions = [],
+  ]) {
+    const copy = structuredClone(saved);
+    change(copy);
+    assert.throws(() => residual(short, copy));
+  }
+  const { next, config, plan } = residual(short, saved);
+  assert.equal(plan.totals.requests, 2);
+  assert.equal(plan.packets[0].disposition, "quarantined");
+  const suffix = session(t);
+  const done = await suffix.run(next, approve(next, config));
+  assert.deepEqual(done.responses[0], saved.responses[0]);
+  assert.deepEqual([...first.calls, ...suffix.calls], short.packets.map(p => p.domain));
+  assert.equal(suffix.checkpoint().ledger.accounting.attempts, 2);
+});
+
+test("foreign symbols, ambiguity and unaffordable plans still stop spending", async t => {
+  const invalid = session(t, { edit: c => c.concepts[0].symbolIds = ["sym:.:Invented"] });
+  await assert.rejects(invalid.run(short));
+  assert.equal(invalid.calls.length, 1);
+  assert.equal(invalid.checkpoint().responses.length, 0);
+  const failed = session(t, { edit: contradict, rateLimit: 2 });
+  await assert.rejects(failed.run(short));
+  assert.equal(failed.calls.length, 2);
+  const prior = failed.checkpoint();
+  assert.equal(prior.responses[0].quarantine.code, "contradictory-abstention");
+  assert.deepEqual(residual(short, prior).plan.resume.blocked, [short.packets[1].domain]);
+  const capped = session(t, { edit: contradict });
+  await assert.rejects(capped.run(short, { ...initial, RATE: "125,500,1" }));
+  assert.equal(capped.calls.length, 0);
+});
+
+test("typed outcome inversion survives full checkpoint replay but cannot fill persistence coverage", async t => {
+  const first = session(t, { edit: c => {
+    if (c.domain === "storage") c.rules.find(r => r.when === "default-memory-store").outcome = "queues-snapshot";
+  } });
+  await assert.rejects(first.run(current, approve(current), {
+    head: () => first.calls.at(-1) === "storage" ? "moved" : revision,
+  }), /Main moved/);
+  const saved = first.checkpoint();
+  const { candidate, quarantine } = saved.responses.at(-1);
+  const i = candidate.rules.findIndex(r => r.when === "default-memory-store");
+  assert.deepEqual(quarantine, { code: "contradictory-field", path: "/rules/" + i + "/outcome",
+    claimId: candidate.rules[i].id, subject: candidate.rules[i].subject, evidence: [...candidate.rules[i].evidence].sort(),
+    expected: "nonpersistent", actual: "queues-snapshot" });
+  const { next, config } = residual(current, saved);
+  const suffix = session(t);
+  const done = await suffix.run(next, approve(next, config));
+  assert.deepEqual([...first.calls, ...suffix.calls], current.packets.map(p => p.domain));
+  const { report, accounting } = candidateFor(current, done.plan, done.responses);
+  assert.equal(accounting.estimatedMicroUsd, first.calls.length * 425 + suffix.calls.length * 426);
+  assert.equal(report.status, "quarantined");
+  assert(report.quality.gaps.includes("persistence"));
+  assert.deepEqual(report.rejected[0].diagnostic, quarantine);
+});
+
+test("out-of-scope behavior and malformed output are not quarantinable", async t => {
+  const subset = { ...current, packets: [current.packets.find(p => p.domain === "storage"), browser] };
+  for (const edit of [c => c.rules[0].scope = "frontend", c => delete c.abstentions]) {
+    const attempt = session(t, { edit });
+    await assert.rejects(attempt.run(subset));
+    assert.equal(attempt.calls.length, 1);
+    assert.equal(attempt.checkpoint().responses.length, 0);
+    assert.equal(attempt.checkpoint().ledger.entries[0].status, "rejected-response");
+  }
 });

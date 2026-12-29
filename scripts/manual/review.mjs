@@ -49,7 +49,8 @@ export function reviewSnapshot(facts, previous, plan, responses) {
   const valid = validRows.map(row => ({ ...row, candidate: { ...row.candidate,
     aliases: [], observations: [], compositions: [] } }));
   const executionComplete = selected.packets.every(p => responses.filter(r => r.domain === p.domain).length === 1);
-  const mechanicallyValid = executionComplete && rejected.length === 0;
+  const mechanicallyValid = executionComplete && rejected.every(r => r.diagnostic);
+  const semanticallyValid = mechanicallyValid && rejected.length === 0;
   const quality = qualityOf(data);
   const counts = { accepted: 0, pending: coverage.candidateRecords, rejected: 0, retainedDomains: facts.packets.length - selected.packets.length };
   for (const { candidate } of domains.filter(row => !validRows.includes(row))) {
@@ -57,7 +58,8 @@ export function reviewSnapshot(facts, previous, plan, responses) {
       n + (Array.isArray(candidate?.[key]) ? candidate[key].length : 0), 0));
   }
   return {
-    status: mechanicallyValid ? "unapproved" : "incomplete", executionComplete, mechanicallyValid,
+    status: !mechanicallyValid ? "incomplete" : semanticallyValid ? "unapproved" : "quarantined",
+    executionComplete, mechanicallyValid, semanticallyValid,
     counts, coverage, quality, rejected, discoveries, review: decisionsFor(data), releaseReady: false,
     domains: valid, preview: data, changes: changes(previous.domains, valid, facts),
   };
@@ -76,7 +78,7 @@ export function approveSnapshot(artifact, env) {
   assert.equal(plan.revision, env.REVIEWED_REVISION);
   assert.equal(plan.profile.mode, "live");
   assert.equal(report.status, "unapproved");
-  assert(report.executionComplete && report.mechanicallyValid && !report.rejected.length &&
+  assert(report.executionComplete && report.mechanicallyValid && report.semanticallyValid && !report.rejected.length &&
     report.coverage.analyzed === report.coverage.total);
   assert(qualityOf(report.preview).ready, "Inadequate essential coverage");
   assert.equal(env.DECISIONS_SHA, decisionHash(report.preview, env.APPROVE_DIGEST), "Missing exact claim decisions");

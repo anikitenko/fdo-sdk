@@ -65,11 +65,11 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
       totals.boundMicroUsd += boundMicroUsd;
     }
     requests.push({ domain, digest, body });
-    const disposition = index >= offset ? "request" : index < resume.reused ? "reused" : "blocked";
+    const disposition = index >= offset ? "request" : index < resume.reused ? (inputs.checkpoint.responses[index].quarantine ? "quarantined" : "reused") : "blocked";
     return { domain, digest, disposition, requestSha256, bytes, inputTokens, outputTokens, boundMicroUsd };
   });
   assert(totals.boundMicroUsd <= profile.maxMicroUsd, "Run exceeds approved ceiling");
-  const plan = { version: "factory-v2", revision, runId, mode, profile, endpoint,
+  const plan = { version: "factory-v3", revision, runId, mode, profile, endpoint,
     sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume };
   return { plan, requests };
 }
@@ -84,17 +84,25 @@ export function requestProfile(plan, index) {
 
 export const maxCheckpointBytes = 5 * 1024 * 1024;
 
-// Missing responses outside the completed prefix are expected until final review.
-// All knowable collisions, citations and typed claims still have to pass now.
+// Recompute semantic disposition from the SDK. Never accept a provider or
+// checkpoint assertion that a domain passed or belongs in quarantine.
 export function verifyPrefix(inputs, responses) {
+  for (const [i, row] of responses.entries()) {
+    const packet = inputs.packets[i];
+    assert(packet && row.domain === packet.domain && row.digest === packet.digest, "Invalid response slot");
+  }
   const { rejected } = mergeDomains(inputs, responses);
   const domains = new Set(responses.map(r => r.domain));
-  const failure = rejected.find(r => domains.has(r.domain));
-  if (failure) {
-    const category = ["duplicate", "contradict", "unresolved", "unsupported", "evidence", "deprecated"]
-      .find(word => failure.reason.includes(word));
-    throw Object.assign(Error("invalid-domain-claim"), { reason: category ?? "invalid-domain-claim" });
+  const quarantine = new Map();
+  for (const failure of rejected) {
+    if (!domains.has(failure.domain)) continue;
+    if (!failure.diagnostic) {
+      const reason = failure.reason.includes("duplicate") ? "duplicate" : "invalid-domain-claim";
+      throw Object.assign(Error("invalid-domain-claim"), { reason });
+    }
+    quarantine.set(failure.domain, failure.diagnostic);
   }
+  return quarantine;
 }
 
 export function account(plan, entries) {
@@ -168,6 +176,7 @@ function auditCheckpoint(inputs, env, profile, depth) {
     assert.match(failure.reason, /^[a-zA-Z -]{1,64}$/);
   }
   const blocked = [];
+  const quarantine = verifyPrefix(inputs, responses);
   for (const [i, entry] of entries.entries()) {
     const index = start + i;
     const { domain, requestSha256, digest } = plan.packets[index];
@@ -190,11 +199,12 @@ function auditCheckpoint(inputs, env, profile, depth) {
     const { candidate, usage } = responses[index];
     assert(Buffer.byteLength(JSON.stringify(candidate)) <= plan.profile.limits.candidateBytes);
     const billed = meter(requestProfile(plan, index), usage);
-    assert.deepEqual(responses[index], { domain, digest, candidate, ...billed });
-    assert.deepEqual(entry, { domain, requestSha256, status: "received", ...billed, candidateSha256: hash(candidate) });
+    const diagnostic = quarantine.get(domain);
+    assert.deepEqual(responses[index], { domain, digest, candidate, ...billed,
+      ...(diagnostic && { quarantine: diagnostic }) });
+    assert.deepEqual(entry, { domain, requestSha256, status: diagnostic ? "quarantined" : "received", ...billed, candidateSha256: hash(candidate) });
     assert(hash(rebuilt.requests[index].body) === requestSha256);
   }
   assert.deepEqual(ledger, ledgerFor(plan, entries, "incomplete", failure));
-  verifyPrefix(inputs, responses);
   return { checkpointSha256: env.APPROVE_DIGEST, plan, ledger, reused: responses.length, blocked };
 }
