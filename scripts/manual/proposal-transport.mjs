@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import https from "node:https";
-import { endpoint, envelope, limits, meter, prepare } from "./proposal-contract.mjs";
+import { endpoint, envelope, hash, limits, meter, prepare } from "./proposal-contract.mjs";
 
 function post(body, key, send, signal) {
   return new Promise((resolve, reject) => {
@@ -22,6 +22,7 @@ function post(body, key, send, signal) {
       const chunks = [];
       let size = 0;
       res.on("error", reject);
+      res.on("aborted", () => reject(Error("incomplete")));
       res.on("data", chunk => {
         size += chunk.length;
         if (size > limits.responseBytes) {
@@ -52,21 +53,58 @@ export function checkApproval({ profile, digest, revision }, env) {
   assert(typeof key === "string" && /^[!-~]{16,512}$/.test(key));
 }
 
-// Both proposal formats share authorization, TLS, strict Responses parsing,
-// accounting and sanitization. Callers claim the attempt before this operation.
-export async function sendApproved(request, env, validate, send = https.request, timeout = AbortSignal.timeout) {
+// JSON.parse silently keeps the last occurrence of a key. Check the already
+// syntax-validated envelope for ambiguous fields, including escaped spellings.
+// Text inside a string (in particular the proposal) is opaque to this scan.
+function parseReceipt(bytes) {
+  const json = new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const response = JSON.parse(json);
+  const objects = [];
+  let field;
+  for (const match of json.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    const [token] = match;
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (token.endsWith(":")) {
+      const key = JSON.parse(token.slice(0, -1));
+      const keys = objects.at(-1);
+      assert(!keys.has(key));
+      keys.add(key);
+      if (objects.length === 1) field = key;
+      if (objects.length === 2 && field === "usage" && ["input_tokens", "output_tokens", "total_tokens"].includes(key)) {
+        // A fractional count can round to a safe integer during JSON.parse.
+        const count = /\s*\d+\s*[,}]/y;
+        count.lastIndex = match.index + token.length;
+        assert(count.test(json));
+      }
+    }
+  }
+  return response;
+}
+
+// A reflected secret must never reach a checkpoint. Check the literal text
+// and printable JSON escapes even when the proposal itself is malformed.
+function echoesKey(text, key) {
+  return text.includes(key) || text.replace(/\\(u[\da-fA-F]{4}|["\\/])/g, (_, escape) =>
+    escape.length === 1 ? escape : String.fromCharCode(parseInt(escape.slice(1), 16))).includes(key);
+}
+
+// The caller claims the attempt first. Return only a bounded, completed,
+// metered receipt. Candidate syntax and SDK semantics belong to collection.
+export async function collectApproved(request, env, send = https.request, timeout = AbortSignal.timeout) {
   checkApproval(request, env);
   const { profile, body } = request;
+  const key = env.OPENAI_API_KEY;
   const signal = timeout(profile.limits.timeoutMs);
   let outcome = "transport-error";
   let reason = "transport";
   let billing = { usage: null, estimatedMicroUsd: null };
   try {
-    const bytes = await post(JSON.stringify(body), env.OPENAI_API_KEY, send, signal);
+    const bytes = await post(JSON.stringify(body), key, send, signal);
     assert(!signal.aborted);
     outcome = "rejected-response";
     reason = "invalid-provider-json";
-    const response = JSON.parse(new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    const response = parseReceipt(bytes);
     // Preserve credible token counts even if the response exceeds its budget.
     const { input_tokens, output_tokens, total_tokens } = response.usage ?? {};
     if ([input_tokens, output_tokens, total_tokens].every(n => Number.isSafeInteger(n) && n >= 0) &&
@@ -87,15 +125,28 @@ export async function sendApproved(request, env, validate, send = https.request,
     assert(content.type === "output_text" && typeof content.text === "string");
     reason = "invalid-or-oversized-candidate";
     assert(Buffer.byteLength(content.text) <= profile.limits.candidateBytes);
-    const data = JSON.parse(content.text);
-    // All schemas disallow escaped punctuation. Reject duplicate keys and alternate spellings.
-    assert(JSON.stringify(data) === content.text.replace(/"[^"]*"|\s+/g, s => s.startsWith('"') ? s : ""));
-    assert(!content.text.includes(env.OPENAI_API_KEY));
-    reason = "invalid-shape-or-reference";
-    return { candidate: validate(data), ...billing };
+    if (echoesKey(content.text, key))
+      return { withheld: true, textSha256: hash(content.text), ...billing };
+    return { text: content.text, ...billing };
   } catch {
     // Errors may echo headers or private provider payloads.
     throw Object.assign(Error(signal.aborted ? "timeout" : outcome), { billing, reason });
+  }
+}
+
+// Historical pilot protocol. Keep its one-shot validation semantics isolated
+// from the factory's independent per-domain content decisions.
+export async function sendApproved(request, env, validate, send, timeout) {
+  const { text, usage, estimatedMicroUsd } = await collectApproved(request, env, send, timeout);
+  const billing = { usage, estimatedMicroUsd };
+  let reason = "invalid-or-oversized-candidate";
+  try {
+    const data = JSON.parse(text);
+    assert(JSON.stringify(data) === text.replace(/"[^"]*"|\s+/g, s => s.startsWith('"') ? s : ""));
+    reason = "invalid-shape-or-reference";
+    return { candidate: validate(data), ...billing };
+  } catch {
+    throw Object.assign(Error("rejected-response"), { billing, reason });
   }
 }
 

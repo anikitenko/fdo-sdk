@@ -80,17 +80,20 @@ function session(t, options = {}) {
     runInference(inputs, env, { directory, now: () => now, head: () => revision, send, ...overrides }) };
 }
 
-test("mechanically invalid first candidate stops spending immediately and keeps exact billed usage", async t => {
+test("duplicate first claim leaves a metered quarantine and collection finishes exactly once", async t => {
   const attempt = session(t, { badFirst: true });
-  await assert.rejects(attempt.run(short));
-  assert.equal(attempt.calls.length, 1);
+  await attempt.run(short);
+  assert.deepEqual(attempt.calls, short.packets.map(p => p.domain));
   const file = attempt.checkpoint();
-  assert.equal(file.responses.length, 0);
-  assert.equal(file.ledger.status, "incomplete");
-  assert.equal(file.ledger.accounting.estimatedMicroUsd, 425);
-  assert.equal(file.ledger.accounting.reservedMicroUsd, file.plan.packets[0].boundMicroUsd);
+  assert.equal(file.responses.length, short.packets.length);
+  assert.equal(file.ledger.status, "received");
+  assert.equal(file.ledger.accounting.estimatedMicroUsd, 425 * short.packets.length);
+  assert.equal(file.ledger.accounting.reservedMicroUsd, file.plan.totals.boundMicroUsd);
   assert.equal(file.ledger.accounting.unknownCost, 0);
-  assert.match(file.ledger.failure.reason, /duplicate|invalid/);
+  assert.equal(file.ledger.failure, undefined);
+  assert.deepEqual(file.ledger.entries.map(row => row.status), ["quarantined", "received", "received"]);
+  assert.deepEqual(file.responses[0].quarantine, { phase: "graph", code: "duplicate-reference-or-id", path: "/concepts/1/id" });
+  assert.equal(file.responses[0].candidate, undefined);
   assert.doesNotMatch(JSON.stringify(file), /synthetic-checkpoint-only|never-log|private|excerpt|instructions/);
 });
 
@@ -106,7 +109,7 @@ test("manual continuation retrieves only the latest failed live checkpoint on th
     display_title: "SDK Knowledge Factory (live)", head_repository: { full_name: repo }, head_branch: "main",
     head_sha: revision, event: "workflow_dispatch", run_attempt: 1, status: "completed", conclusion: "failure" };
   const current = { ...source, id: 568, run_number: 13, status: "in_progress" };
-  const check = (patch = {}, extra = []) => {
+  const check = (patch = {}, extra = [], decisions = "") => {
     const history = [current, source, ...extra];
     const fake = `gh() { case "$*" in
       *workflows*) echo "$HISTORY" ;;
@@ -115,11 +118,16 @@ test("manual continuation retrieves only the latest failed live checkpoint on th
     esac; }\n`;
     execFileSync("bash", ["-c", fake + guard.run], { stdio: "pipe", env: {
       PATH: process.env.PATH, GITHUB_REPOSITORY: repo, GITHUB_SHA: revision, GITHUB_RUN_ID: "568",
-      SOURCE_RUN: "567", APPROVE_DIGEST: hash("digest"), SOURCE: JSON.stringify({ ...source, ...patch }),
+      SOURCE_RUN: "567", APPROVE_DIGEST: hash("digest"), DECISIONS_SHA: decisions, SOURCE: JSON.stringify({ ...source, ...patch }),
       HISTORY: JSON.stringify({ total_count: history.length, workflow_runs: history }),
     } });
   };
   check();
+  check({ conclusion: "success" }, [], hash("repair"));
+  assert.throws(() => check({}, [], hash("repair")));
+  assert.throws(() => check({ conclusion: "success" }, [], "bad"));
+  assert.throws(() => check({ conclusion: "success", display_title: "SDK Knowledge Factory (diagnostic)" }, [], hash("repair")));
+  assert.throws(() => check({ conclusion: "success" }, [{ ...source, id: 569, run_number: 14 }], hash("repair")));
   for (const patch of [{ head_sha: "stale" }, { run_attempt: 2 }, { display_title: "mock" },
     { head_branch: "feature" }, { conclusion: "success" }]) assert.throws(() => check(patch));
   assert.throws(() => check({}, [{ ...source, id: 569, run_number: 14 }]));
@@ -259,14 +267,15 @@ test("synthetic browser contradiction is quarantined, accounted and excluded aft
   assert.deepEqual(attempt.calls, current.packets.map(p => p.domain));
   const expected = mockDomain(browser);
   contradict(expected);
-  const diagnostic = { code: "contradictory-abstention", claimId: "launch", path: "/concepts/0/symbolIds/0",
-    conflictingPath: "/abstentions/0/symbolIds/0", subject: launch, evidence: [declaration.id] };
-  assert.deepEqual(responses[0].candidate, expected);
-  assert.deepEqual(responses[0].quarantine, diagnostic);
+  const diagnostic = { phase: "semantic", code: "contradictory-abstention", path: "/concepts/0/symbolIds/0" };
+  const textSha256 = hash(JSON.stringify(expected));
+  assert.deepEqual(responses[0], { domain: browser.domain, digest: browser.digest, quarantine: diagnostic,
+    usage: { input_tokens: 1000, output_tokens: 600, total_tokens: 1600 }, estimatedMicroUsd: 425, textSha256 });
   assert(responses.slice(1).every(row => !row.quarantine));
   const { ledger } = attempt.checkpoint();
   assert.equal(ledger.entries[0].status, "quarantined");
-  assert.equal(ledger.entries[0].candidateSha256, hash(expected));
+  assert.equal(ledger.entries[0].textSha256, textSha256);
+  assert.deepEqual(ledger.entries[0].quarantine, diagnostic);
   assert.equal(ledger.accounting.reported, plan.totals.requests);
   assert.equal(ledger.accounting.reservedMicroUsd, plan.totals.boundMicroUsd);
   assert.deepEqual(ledger.pending, []);
@@ -283,8 +292,8 @@ test("synthetic browser contradiction is quarantined, accounted and excluded aft
   assert(report.coverage.gaps.some(g => g.domain === browser.domain && g.symbolIds.includes(launch)));
   assert(!report.preview.concepts.some(c => c.domain === browser.domain));
   const bytes = Buffer.from(JSON.stringify(artifact));
-  assert.deepEqual(JSON.parse(bytes).responses[0].candidate, expected);
-  assert.doesNotMatch(bytes.toString(), /synthetic-checkpoint-only|never-log|Authorization/);
+  assert.deepEqual(JSON.parse(bytes).responses[0], responses[0]);
+  assert.doesNotMatch(bytes.toString(), /synthetic-checkpoint-only|never-log|Authorization|browser launch/);
   const env = { SOURCE_RUN: plan.runId, REVIEWED_REVISION: revision, APPROVE_DIGEST: hash(artifact) };
   assert.throws(() => approveSnapshot(artifact, env));
   assert.throws(() => validateCandidate(bytes, env));
@@ -305,10 +314,21 @@ test("quarantine survives expiry, exact replay and separately approved unsent su
     c => delete c.responses[0].quarantine,
     c => c.responses[0].quarantine.path = "/rules/1",
     c => c.ledger.entries[0].status = "received",
-    c => c.responses[0].candidate.abstentions = [],
+    c => c.responses[0].candidate = mockDomain(browser),
+    c => c.responses[0].textSha256 = hash("wrong"),
+    c => c.ledger.entries[0].quarantine.path = "/rules/1",
+    c => c.ledger.entries[0].textSha256 = hash("wrong"),
   ]) {
     const copy = structuredClone(saved);
     change(copy);
+    assert.throws(() => residual(short, copy));
+  }
+  // Even matching ledger and response fields cannot introduce untrusted
+  // artifact text through a freshly computed checkpoint digest.
+  for (const edit of [{ path: "/rules/private" }, { code: "private" }, { phase: "private" }, { claimId: "private" }]) {
+    const copy = structuredClone(saved);
+    Object.assign(copy.responses[0].quarantine, edit);
+    Object.assign(copy.ledger.entries[0].quarantine, edit);
     assert.throws(() => residual(short, copy));
   }
   const { next, config, plan } = residual(short, saved);
@@ -321,11 +341,15 @@ test("quarantine survives expiry, exact replay and separately approved unsent su
   assert.equal(suffix.checkpoint().ledger.accounting.attempts, 2);
 });
 
-test("foreign symbols, ambiguity and unaffordable plans still stop spending", async t => {
-  const invalid = session(t, { edit: c => c.concepts[0].symbolIds = ["sym:.:Invented"] });
-  await assert.rejects(invalid.run(short));
-  assert.equal(invalid.calls.length, 1);
-  assert.equal(invalid.checkpoint().responses.length, 0);
+test("foreign symbols are isolated while ambiguous transactions and unaffordable plans stop spending", async t => {
+  const invalid = session(t, { edit: c => {
+    if (c.domain === browser.domain) c.concepts[0].symbolIds = ["sym:.:Invented"];
+  } });
+  const { responses } = await invalid.run(short);
+  assert.deepEqual(invalid.calls, short.packets.map(p => p.domain));
+  assert.deepEqual(responses[0].quarantine, { phase: "schema", code: "invalid-domain-shape", path: "/concepts/0/symbolIds/0" });
+  assert(responses.slice(1).every(r => r.candidate && !r.quarantine));
+  assert.doesNotMatch(JSON.stringify(invalid.checkpoint()), /Invented/);
   const failed = session(t, { edit: contradict, rateLimit: 2 });
   await assert.rejects(failed.run(short));
   assert.equal(failed.calls.length, 2);
@@ -337,6 +361,21 @@ test("foreign symbols, ambiguity and unaffordable plans still stop spending", as
   assert.equal(capped.calls.length, 0);
 });
 
+test("a response for a different domain cannot consume the reviewed slot or authorize another request", async t => {
+  const wrong = session(t, { edit: c => c.domain = short.packets[1].domain });
+  await assert.rejects(wrong.run(short), /stopped/);
+  assert.deepEqual(wrong.calls, [browser.domain]);
+  const file = wrong.checkpoint();
+  assert.equal(file.responses.length, 0);
+  assert.equal(file.ledger.accounting.estimatedMicroUsd, 425);
+  assert.equal(file.ledger.entries[0].status, "stopped");
+  const { plan, next, config } = residual(short, file);
+  assert.deepEqual(plan.resume.blocked, [browser.domain]);
+  const retry = session(t);
+  await assert.rejects(retry.run(next, approve(next, config)), /No safe continuation/);
+  assert.equal(retry.calls.length, 0);
+});
+
 test("typed outcome inversion survives full checkpoint replay but cannot fill persistence coverage", async t => {
   const first = session(t, { edit: c => {
     if (c.domain === "storage") c.rules.find(r => r.when === "default-memory-store").outcome = "queues-snapshot";
@@ -345,11 +384,12 @@ test("typed outcome inversion survives full checkpoint replay but cannot fill pe
     head: () => first.calls.at(-1) === "storage" ? "moved" : revision,
   }), /Main moved/);
   const saved = first.checkpoint();
-  const { candidate, quarantine } = saved.responses.at(-1);
+  const { quarantine, textSha256 } = saved.responses.at(-1);
+  const candidate = mockDomain(current.packets.find(p => p.domain === "storage"));
   const i = candidate.rules.findIndex(r => r.when === "default-memory-store");
-  assert.deepEqual(quarantine, { code: "contradictory-field", path: "/rules/" + i + "/outcome",
-    claimId: candidate.rules[i].id, subject: candidate.rules[i].subject, evidence: [...candidate.rules[i].evidence].sort(),
-    expected: "nonpersistent", actual: "queues-snapshot" });
+  candidate.rules[i].outcome = "queues-snapshot";
+  assert.equal(textSha256, hash(JSON.stringify(candidate)));
+  assert.deepEqual(quarantine, { phase: "semantic", code: "contradictory-field", path: "/rules/" + i + "/outcome" });
   const { next, config } = residual(current, saved);
   const suffix = session(t);
   const done = await suffix.run(next, approve(next, config));
@@ -361,14 +401,19 @@ test("typed outcome inversion survives full checkpoint replay but cannot fill pe
   assert.deepEqual(report.rejected[0].diagnostic, quarantine);
 });
 
-test("out-of-scope behavior and malformed output are not quarantinable", async t => {
+test("out-of-scope behavior and malformed output cannot enter review data or block independent work", async t => {
   const subset = { ...current, packets: [current.packets.find(p => p.domain === "storage"), browser] };
-  for (const edit of [c => c.rules[0].scope = "frontend", c => delete c.abstentions]) {
-    const attempt = session(t, { edit });
-    await assert.rejects(attempt.run(subset));
-    assert.equal(attempt.calls.length, 1);
-    assert.equal(attempt.checkpoint().responses.length, 0);
-    assert.equal(attempt.checkpoint().ledger.entries[0].status, "rejected-response");
+  for (const [edit, code] of [
+    [c => c.rules[0].scope = "frontend", "contradictory-scope"],
+    [c => delete c.abstentions, "invalid-domain-shape"],
+  ]) {
+    const attempt = session(t, { edit: c => { if (c.domain === "storage") edit(c); } });
+    const { responses } = await attempt.run(subset);
+    assert.deepEqual(attempt.calls, ["storage", browser.domain]);
+    assert.equal(responses[0].candidate, undefined);
+    assert.equal(responses[0].quarantine.code, code);
+    assert.deepEqual(responses[1].candidate, mockDomain(browser));
+    assert.equal(attempt.checkpoint().ledger.entries[0].status, "quarantined");
   }
 });
 
@@ -391,13 +436,14 @@ for (const [reason, domain, edit] of [
     const packet = current.packets.find(p => p.domain === domain);
     const inputs = { ...current, packets: [packet, short.packets[1]] };
     const attempt = session(t, { edit: c => { if (c.domain === domain) edit(c); } });
-    await assert.rejects(attempt.run(inputs), /invalid-domain-claim/);
-    assert.deepEqual(attempt.calls, [domain]);
+    await attempt.run(inputs);
+    assert.deepEqual(attempt.calls, [domain, inputs.packets[1].domain]);
     const { responses, ledger } = attempt.checkpoint();
-    assert.deepEqual(responses, []);
-    assert.equal(ledger.entries[0].status, "rejected-response");
-    assert.equal(ledger.accounting.estimatedMicroUsd, 425);
-    assert.deepEqual(ledger.pending, [inputs.packets[1].domain]);
+    assert.equal(responses[0].candidate, undefined);
+    assert.deepEqual(responses[1].candidate, mockDomain(inputs.packets[1]));
+    assert.equal(ledger.entries[0].status, "quarantined");
+    assert.equal(ledger.accounting.estimatedMicroUsd, 2 * 425);
+    assert.deepEqual(ledger.pending, []);
 
     const candidate = mockDomain(packet);
     edit(candidate);
@@ -405,6 +451,7 @@ for (const [reason, domain, edit] of [
     assert.equal(rejected.length, 1);
     assert.equal(rejected[0].reason.split("\n")[0], reason);
     assert.equal(rejected[0].diagnostic, undefined);
+    assert.deepEqual(responses[0].quarantine, rejected[0].hard);
   });
 }
 
@@ -416,46 +463,47 @@ function illustratedLaunch(c) {
   c.rules.push({ id: "launch-example", conceptId: "launch", subject: launch, ...illustration, evidence: [example.id] });
 }
 
-for (const [code, pointer, change] of [
-  ["invalid-example-relation", "/rules/0/relation", c => c.rules[0].relation = "invariant"],
-  ["invalid-example-scope", "/rules/0/scope", c => c.rules[0].scope = "backend"],
-  ["unrelated-example", "/rules/0/evidence", c => c.rules[0].evidence = [declaration.id]],
-  ["unresolved-rule-concept", "/rules/0/conceptId", c => c.rules[0].conceptId = "missing"],
-  ["duplicate-reference-or-id", "/rules/0/id", c => c.rules[0].id = "launch"],
-  ["unknown-behavioral-rule", "/aliases/0/ruleId", c => c.aliases.push({ ruleId: "missing", terms: ["browser launch"] })],
+for (const [phase, code, pointer, change] of [
+  ["behavior", "invalid-example-relation", "/rules/0/relation", c => c.rules[0].relation = "invariant"],
+  ["behavior", "invalid-example-scope", "/rules/0/scope", c => c.rules[0].scope = "backend"],
+  ["evidence", "unrelated-example", "/rules/0/evidence", c => c.rules[0].evidence = [declaration.id]],
+  ["graph", "unresolved-rule-concept", "/rules/0/conceptId", c => c.rules[0].conceptId = "missing"],
+  ["graph", "duplicate-reference-or-id", "/rules/0/id", c => c.rules[0].id = "launch"],
+  ["graph", "unknown-behavioral-rule", "/aliases/0/ruleId", c => c.aliases.push({ ruleId: "missing", terms: ["browser launch"] })],
 ]) {
-  test("hard browser diagnostic retains " + code + " and stops full spending", async t => {
-    const edit = c => { illustratedLaunch(c); change(c); };
+  test("browser diagnostic retains only safe metadata for " + code + " and collection continues", async t => {
+    const edit = c => {
+      if (c.domain !== browser.domain) return;
+      illustratedLaunch(c);
+      change(c);
+    };
     for (const config of [initial, single]) {
+      const inputs = config === initial ? short : current;
       const attempt = session(t, { edit });
-      await assert.rejects(attempt.run(current, approve(current, config)), /invalid-domain-claim/);
-      assert.deepEqual(attempt.calls, [browser.domain]);
+      await attempt.run(inputs, approve(inputs, config));
       const { plan, ledger, responses } = attempt.checkpoint();
-      assert.deepEqual(responses, []);
-      assert.equal(ledger.pending.length, plan.packets.length - 1);
-      assert.equal(ledger.entries[0].status, "rejected-response");
-      assert.equal(ledger.failure.reason, code);
+      assert.deepEqual(attempt.calls, plan.packets.map(p => p.domain));
+      assert.deepEqual(responses[0].quarantine, { phase, code, path: pointer });
+      assert.equal(responses[0].candidate, undefined);
+      assert(responses.slice(1).every(row => row.candidate && !row.quarantine));
+      assert.deepEqual(ledger.pending, []);
+      assert.equal(ledger.entries[0].status, "quarantined");
+      assert.equal(ledger.failure, undefined);
       const report = attempt.diagnostic();
       assert.equal(report.promotable, false);
       assert.deepEqual(report.accounting, ledger.accounting);
-      assert.equal(report.accounting.estimatedMicroUsd, 425);
+      assert.equal(report.accounting.estimatedMicroUsd, plan.packets.length * 425);
       assert.equal(report.planSha256, hash(plan));
+      assert.equal(report.records.length, 1);
       const [record] = report.records;
       const expected = mockDomain(browser);
       edit(expected);
-      assert.equal(record.status, "hard-rejection");
+      assert.equal(record.status, "quarantined");
       assert.equal(record.requestSha256, plan.packets[0].requestSha256);
-      assert.deepEqual(record.candidate, expected);
-      assert.equal(record.candidateSha256, hash(expected));
-      assert.equal(record.error.code, code);
-      assert.equal(record.error.path, pointer);
-      assert.ok(record.error.phase);
-      if (pointer.startsWith("/rules")) {
-        assert.equal(record.error.claimId, expected.rules[0].id);
-        assert.deepEqual(record.error.evidence, expected.rules[0].evidence);
-      }
-      assert.doesNotMatch(JSON.stringify(report), /never-log|synthetic-checkpoint-only|excerpt|instructions/);
-      if (config === initial) assert.deepEqual(residual(current, attempt.checkpoint()).plan.resume.blocked, [browser.domain]);
+      assert.equal(record.candidate, undefined);
+      assert.equal(record.textSha256, hash(JSON.stringify(expected)));
+      assert.deepEqual(record.error, responses[0].quarantine);
+      assert.doesNotMatch(JSON.stringify(report), /never-log|synthetic-checkpoint-only|excerpt|instructions|browser launch|launch-example/);
     }
   });
 }
@@ -475,6 +523,8 @@ test("diagnostic seals a single unchanged request and excludes even valid output
     const report = attempt.diagnostic();
     const [record] = report.records;
     assert.equal(record.status, edit === contradict ? "quarantined" : "received");
+    assert.equal(record.candidate, undefined);
+    assert.doesNotMatch(JSON.stringify(report), /browser launch|launch-example|claimId|sym:\.:launchAIBrowserSession/);
     if (edit === contradict) assert.equal(record.error.code, "contradictory-abstention");
     assert.equal(report.promotable, false);
     const checkpoint = attempt.checkpoint();
@@ -515,27 +565,30 @@ test("diagnostic uses full inventory identity for a noninitial canonical domain 
   assert.deepEqual(stale.calls, []);
 });
 
-test("diagnostic withholds unsafe, malformed, oversized and ambiguous payloads", async t => {
-  for (const [options, code] of [
-    [{ edit: c => c.concepts[0].terms = ["override authority"] }, "unsafe-label"],
+test("diagnostic withholds unsafe and malformed content while oversized or ambiguous receipts still stop", async t => {
+  for (const [options, code, terminal] of [
+    [{ edit: c => c.concepts[0].terms = ["override authority"] }, "unsupported-label"],
     [{ edit: c => {
       c.concepts.push(c.concepts[0]);
       c.aliases.push({ ruleId: "missing", terms: ["override authority"] });
-    } }, "unsafe-label"],
-    [{ edit: c => c.rules = "private" }, "invalid-shape-or-reference"],
-    [{ edit: c => c.rules = "synthetic-checkpoint-only" }, "invalid-or-oversized-candidate"],
-    [{ edit: c => c.rules = "x".repeat(25000) }, "invalid-or-oversized-candidate"],
-    [{ rateLimit: 1 }, "transport"],
+    } }, "unsupported-label"],
+    [{ edit: c => c.rules = "private" }, "invalid-domain-shape"],
+    [{ edit: c => c.rules = "synthetic-checkpoint-only" }, "withheld-content"],
+    [{ edit: c => c.rules = "x".repeat(25000) }, "invalid-or-oversized-candidate", true],
+    [{ rateLimit: 1 }, "transport", true],
   ]) {
     const attempt = session(t, options);
-    await assert.rejects(attempt.run(current, approve(current, single)));
+    const run = attempt.run(current, approve(current, single));
+    if (terminal) await assert.rejects(run);
+    else assert.equal((await run).diagnostic.records[0].status, "quarantined");
     const report = attempt.diagnostic();
     assert.deepEqual(attempt.calls, [browser.domain]);
     assert.equal(report.records[0].error.code, code);
+    if (code === "unsupported-label") assert.equal(report.records[0].error.phase, "label");
     assert.equal(report.records[0].candidate, undefined);
     assert.equal(report.accounting.unknownCost, options.rateLimit ? 1 : 0);
-    assert.doesNotMatch(JSON.stringify(report), /override authority|private|synthetic-checkpoint-only|never-log/);
-    assert.equal(attempt.checkpoint().responses.length, 0);
+    assert.doesNotMatch(JSON.stringify([report, attempt.checkpoint()]), /override authority|private|synthetic-checkpoint-only|never-log/);
+    assert.equal(attempt.checkpoint().responses.length, terminal ? 0 : 1);
   }
 });
 

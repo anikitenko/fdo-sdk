@@ -41,21 +41,29 @@ async function main() {
     if (command === "preflight") {
       if (env.SOURCE_RUN || env.APPROVE_DIGEST) {
         assert(env.SOURCE_RUN && env.APPROVE_DIGEST);
-        inputs.checkpoint = read("previous/checkpoint.json", env.APPROVE_DIGEST);
+        if (env.DECISIONS_SHA) {
+          const { replayCandidate, candidateBytes } = await import("./factory-validate.mjs");
+          const file = regularFile(".", directory + "/previous/candidate.json");
+          assert(fs.statSync(file).size <= candidateBytes);
+          const { plan, responses } = replayCandidate(fs.readFileSync(file), env);
+          inputs.repair = { plan, responses, candidateSha256: env.APPROVE_DIGEST, decisionsSha256: env.DECISIONS_SHA };
+        } else inputs.checkpoint = read("previous/checkpoint.json", env.APPROVE_DIGEST);
       }
       const { plan, requests } = makePlan(inputs, env);
       const { Ajv2020 } = await import("ajv/dist/2020.js");
       const ajv = new Ajv2020({ strict: true });
       for (const { body } of requests) ajv.compile(body.text.format.schema);
       const digest = hash(plan);
-      if (!inputs.checkpoint) fs.mkdirSync(directory, { mode: 0o700 });
+      if (!inputs.checkpoint && !inputs.repair) fs.mkdirSync(directory, { mode: 0o700 });
       save("inputs.json", inputs);
       save("plan.json", plan);
       output("digest", digest);
       const { revision, runId, mode, profile, totals } = plan;
       const resume = plan.resume && { runId: plan.resume.plan.runId, checkpointSha256: plan.resume.checkpointSha256,
         reused: plan.resume.reused, blocked: plan.resume.blocked, previousAccounting: plan.resume.ledger.accounting };
-      console.log(JSON.stringify({ revision, runId, mode, profile, totals, digest, resume }));
+      const repair = plan.repair && { sourceRun: plan.repair.plan.runId, candidateSha256: plan.repair.candidateSha256,
+        decisionsSha256: plan.repair.decisionsSha256, domains: plan.packets.map(p => p.domain) };
+      console.log(JSON.stringify({ revision, runId, mode, profile, totals, digest, resume, repair }));
       if (env.FACTORY_ACTION === "live") assert(!resume?.blocked.length && totals.requests > 0, "No safe continuation");
       return;
     }
@@ -70,12 +78,12 @@ async function main() {
     const candidateSha256 = hash(candidate);
     save("candidate.json", candidate);
     const { status, coverage, counts, executionComplete, mechanicallyValid, semanticallyValid, quality } = candidate.report;
-    console.log(JSON.stringify({ candidateSha256, status, accounting: candidate.accounting,
+    console.log(JSON.stringify({ candidateSha256, status, accounting: candidate.accounting, cumulativeAccounting: candidate.cumulativeAccounting,
       executionComplete, mechanicallyValid, semanticallyValid, quarantinedDomains: candidate.responses.filter(r => r.quarantine).length,
       essentialCoverage: quality.ready, coverageGaps: quality.gaps, releaseReady: false,
       analyzed: coverage.analyzed, total: coverage.total, abstained: coverage.abstained,
       indexedDomains: coverage.indexedDomains, actionableDomains: coverage.actionableDomains, counts }));
-    if (status !== "unapproved") process.exitCode = 1;
+    if (!executionComplete || !mechanicallyValid) process.exitCode = 1;
     return;
   }
   if (command === "live" || command === "mock") {
@@ -85,7 +93,7 @@ async function main() {
     if (env.GENERATION === "diagnostic") {
       const { diagnostic } = result;
       console.log(JSON.stringify({ diagnosticSha256: hash(diagnostic), status: diagnostic.records[0].status }));
-      if (diagnostic.records[0].status !== "received") process.exitCode = 1;
+      if (diagnostic.records[0].status === "quarantined") process.exitCode = 1;
       return;
     }
     save("responses.json", result);

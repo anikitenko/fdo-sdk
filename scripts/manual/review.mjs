@@ -5,10 +5,15 @@ import { inventory } from "../lib/knowledge-inventory.mjs";
 import { changes, fingerprint, mergeDomains, seal, selectPackets, verifySource } from "../lib/knowledge-snapshot.mjs";
 import { decisionsFor, decisionHash, qualityOf } from "../lib/knowledge-quality.mjs";
 import { readSource } from "../lib/knowledge.mjs";
+import { parentOf, resolved } from "./factory-repair.mjs";
 
 function select(facts, source, mode) {
   const { sourceSha256, contractSha256 } = facts;
-  return { sourceSha256, contractSha256, previousSha256: fingerprint(source), packets: selectPackets(facts, source, mode) };
+  const packets = selectPackets(facts, source, mode);
+  const unchanged = facts.packets.filter(p => !packets.includes(p));
+  const retained = { packets: unchanged, domains: unchanged.map(p => source.domains.find(d => d.domain === p.domain)) };
+  return { sourceSha256, contractSha256, previousSha256: fingerprint(source), packets,
+    ...(unchanged.length && { retained }) };
 }
 export function generationInputs(mode) {
   return select(inventory(), readSource(), mode);
@@ -19,44 +24,40 @@ function origin(plan) {
   return { revision, runId, model, planSha256: fingerprint(plan) };
 }
 
-function responseOrigin(plan, domain) {
-  const index = plan.packets.findIndex(p => p.domain === domain);
-  while (plan.resume && index < plan.resume.reused) plan = plan.resume.plan;
-  return origin(plan);
-}
-
 export function reviewSnapshot(facts, previous, plan, responses) {
   const selected = select(facts, previous, plan.mode);
   for (const field of ["sourceSha256", "contractSha256", "previousSha256"]) assert.equal(plan[field], selected[field]);
   const identity = ({ domain, digest }) => ({ domain, digest });
-  assert.deepEqual(plan.packets.map(identity), selected.packets.map(identity), "stale inventory or partial plan");
-  const domains = [];
-  for (const packet of facts.packets) {
-    if (!selected.packets.includes(packet)) {
-      domains.push(previous.domains.find(d => d.domain === packet.domain && d.digest === packet.digest));
-    } else {
-      for (const response of responses.filter(r => r.domain === packet.domain))
-        domains.push({ ...identity(response), origin: responseOrigin(plan, packet.domain), candidate: response.candidate });
-    }
+  const parent = parentOf(plan);
+  const current = resolved(plan, responses);
+  const requested = new Set(plan.packets.map(p => p.domain));
+  const complete = plan.packets.every(p => responses.filter(r => r.domain === p.domain).length === 1);
+  assert.deepEqual((parent ? [...current.values()].map(v => v.row) : plan.packets).map(identity),
+    selected.packets.map(identity), "stale inventory or partial plan");
+  assert(responses.every(r => requested.has(r.domain)), "unexpected response");
+  const domains = [...(selected.retained?.domains ?? [])];
+  const excluded = [];
+  for (const { row, owner } of current.values()) {
+    if (row.quarantine) {
+      assert(!row.candidate);
+      excluded.push({ ...identity(row), receiptSha256: fingerprint(row), origin: origin(owner) });
+      domains.push({ ...identity(row), quarantine: row.quarantine });
+    } else domains.push({ ...identity(row), origin: origin(owner), candidate: row.candidate });
   }
-  assert(responses.every(r => selected.packets.some(p => p.domain === r.domain)), "unexpected response");
   const { data, coverage, rejected, discoveries } = mergeDomains(facts, domains);
-  const requested = new Set(selected.packets.map(p => p.domain));
   for (const row of coverage.domains) row.selection = requested.has(row.domain) ? "requested" : "retained";
   coverage.requested = requested.size;
   coverage.responses = responses.length;
-  const validRows = domains.filter(d => !rejected.some(r => r.domain === d.domain));
-  const valid = validRows.map(row => ({ ...row, candidate: { ...row.candidate,
+  coverage.excluded = excluded;
+  const validRows = facts.packets.flatMap(p => rejected.some(r => r.domain === p.domain) ? [] : domains.filter(d => d.domain === p.domain));
+  const valid = structuredClone(validRows).map(row => ({ ...row, candidate: { ...row.candidate,
     aliases: [], observations: [], compositions: [] } }));
-  const executionComplete = selected.packets.every(p => responses.filter(r => r.domain === p.domain).length === 1);
+  const executionComplete = complete && coverage.analyzed === coverage.total;
   const mechanicallyValid = executionComplete && rejected.every(r => r.diagnostic);
   const semanticallyValid = mechanicallyValid && rejected.length === 0;
   const quality = qualityOf(data);
-  const counts = { accepted: 0, pending: coverage.candidateRecords, rejected: 0, retainedDomains: facts.packets.length - selected.packets.length };
-  for (const { candidate } of domains.filter(row => !validRows.includes(row))) {
-    counts.rejected += Math.max(1, ["concepts", "rules", "recipes"].reduce((n, key) =>
-      n + (Array.isArray(candidate?.[key]) ? candidate[key].length : 0), 0));
-  }
+  const counts = { accepted: 0, pending: coverage.candidateRecords, rejected: rejected.length,
+    retainedDomains: facts.packets.length - requested.size };
   return {
     status: !mechanicallyValid ? "incomplete" : semanticallyValid ? "unapproved" : "quarantined",
     executionComplete, mechanicallyValid, semanticallyValid,
@@ -69,6 +70,13 @@ export function review(plan, responses) {
   return reviewSnapshot(inventory(), readSource(), plan, responses);
 }
 
+export function acceptanceDecision(artifact, approved = false) {
+  const { preview, coverage } = artifact.report;
+  const exclusions = coverage.excluded.map(row => ({ ...row, decision: approved ? "exclude" : "pending" }));
+  return { candidateSha256: fingerprint(artifact), decisions: decisionsFor(preview, approved ? "accept" : "pending"),
+    ...(exclusions.length && { exclusions }) };
+}
+
 // Called only after independent replay of the whole artifact. Deployment
 // authorization to spend and approval to propose a snapshot are separate.
 export function approveSnapshot(artifact, env) {
@@ -78,15 +86,21 @@ export function approveSnapshot(artifact, env) {
   assert.equal(plan.runId, env.SOURCE_RUN);
   assert.equal(plan.revision, env.REVIEWED_REVISION);
   assert.equal(plan.profile.mode, "live");
-  assert.equal(report.status, "unapproved");
-  assert(report.executionComplete && report.mechanicallyValid && report.semanticallyValid && !report.rejected.length &&
-    report.coverage.analyzed === report.coverage.total);
+  assert(report.executionComplete && report.mechanicallyValid && report.coverage.analyzed === report.coverage.total);
+  const decision = acceptanceDecision(artifact, true);
+  if (decision.exclusions) {
+    assert(report.status === "quarantined" && !report.semanticallyValid);
+    assert.deepEqual(report.rejected.map(r => r.domain), decision.exclusions.map(d => d.domain));
+  } else assert(report.status === "unapproved" && report.semanticallyValid && !report.rejected.length);
   assert(qualityOf(report.preview).ready, "Inadequate essential coverage");
-  assert.equal(env.DECISIONS_SHA, decisionHash(report.preview, env.APPROVE_DIGEST), "Missing exact claim decisions");
+  assert.equal(env.DECISIONS_SHA, fingerprint(decision), "Missing exact claim decisions or exclusions");
   verifyBehavior(report.preview, plan.sourceSha256);
   const snapshot = { schemaVersion: "1.0.0", status: "approved", sourceSha256: plan.sourceSha256,
-    contractSha256: plan.contractSha256, domains: report.domains, decisions: decisionsFor(report.preview, "accept") };
-  const source = seal(snapshot, origin(plan), env.APPROVE_DIGEST, env.DECISIONS_SHA);
+    contractSha256: plan.contractSha256, domains: structuredClone(report.domains), decisions: decision.decisions,
+    ...(decision.exclusions && { exclusions: decision.exclusions, reviewSha256: env.DECISIONS_SHA }) };
+  // Keep the installed claim receipt stable. The source seal additionally
+  // binds the maintainer's decision for every withheld domain.
+  const source = seal(snapshot, origin(plan), env.APPROVE_DIGEST, decisionHash(report.preview, env.APPROVE_DIGEST));
   verifySource(source);
   return source;
 }

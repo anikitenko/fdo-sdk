@@ -1,11 +1,9 @@
 // Entirely offline. These tests never use process credentials or a real socket.
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { test } from "node:test";
 import { Project } from "ts-morph";
 import { load as yaml } from "js-yaml";
@@ -13,69 +11,9 @@ import { emptySource } from "../lib/knowledge-snapshot.mjs";
 import { mockDomain } from "../lib/knowledge-domain.mjs";
 import { hash } from "./proposal-contract.mjs";
 import { makePlan } from "./factory-plan.mjs";
-import { runInference } from "./factory-inference.mjs";
 import { candidateFor, validateCandidate } from "./factory-validate.mjs";
-import { generationInputs } from "./review.mjs";
 
-const revision = "a".repeat(40);
-const now = 1900000000000;
-const repo = "anikitenko/fdo-sdk";
-const inputs = generationInputs("full");
-const small = { ...inputs, packets: inputs.packets.slice(0, 3) };
-const live = {
-  MODE: "live", GENERATION: "full", MODEL: "gpt-6-luna", RATE: "125,500,20000000", EXPIRES: "1900003600",
-  GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: repo, GITHUB_REF: "refs/heads/main",
-  GITHUB_WORKFLOW_REF: repo + "/.github/workflows/knowledge-propose.yml@refs/heads/main",
-  GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
-  GITHUB_SHA: revision, GITHUB_WORKFLOW_SHA: revision, MAIN_HEAD: revision, REVIEWED_REVISION: revision,
-  OPENAI_API_KEY: "synthetic-test-only",
-};
-function approved(data, config = live) {
-  const digest = hash(makePlan(data, config, now).plan);
-  return { ...config, INPUT_DIGEST: digest, KNOWLEDGE_APPROVAL: config.GITHUB_RUN_ID + ":" + digest };
-}
-function fixture(t, options = {}) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-factory-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const calls = [];
-  function send(url, settings, respond) {
-    assert.equal(url, "https://api.openai.com/v1/responses");
-    assert.equal(settings.method, "POST");
-    assert.equal(settings.agent, false);
-    assert.equal(settings.headers.Authorization, "Bearer " + live.OPENAI_API_KEY);
-    const request = new EventEmitter();
-    request.end = text => {
-      assert(!text.includes(live.OPENAI_API_KEY));
-      const body = JSON.parse(text);
-      calls.push(body);
-      if (options.timeout) {
-        settings.signal.addEventListener("abort", () => request.emit("error", Error("private")));
-        return;
-      }
-      const data = {
-        object: "response", model: body.model, service_tier: "default", status: "completed",
-        error: null, incomplete_details: null,
-        usage: { input_tokens: 1000, output_tokens: 600, total_tokens: 1600 },
-        output: [{ type: "message", role: "assistant", status: "completed", content: [
-          { type: "output_text", text: JSON.stringify(mockDomain(JSON.parse(body.input))) },
-        ] }],
-      };
-      options.mutate?.(data, calls.length);
-      const stream = Readable.from([Buffer.from(options.raw ?? JSON.stringify(data))]);
-      respond(Object.assign(stream, {
-        complete: true, statusCode: options.status ?? 200,
-        headers: { "content-type": "application/json", "private-header": "never-log" },
-      }));
-    };
-    return request;
-  }
-  return {
-    calls, directory,
-    run: (config = approved(small), data = small, defaults = {}) => runInference(data, config, {
-      directory, now: () => now, head: () => revision, send, ...defaults,
-    }),
-  };
-}
+import { approved, fixture, inputs, live, now, repo, revision, small } from "./factory-fixture.mjs";
 
 test("manual-only, least-privilege workflow gates inference and separate PR creation", () => {
   const read = file => fs.readFileSync(".github/workflows/" + file, "utf8");
@@ -272,7 +210,7 @@ test("an interrupted, expired or moved run stops before the next request, never 
   }
 });
 
-test("refusal, redirect, timeout, oversized output, duplicate keys, missing or excess usage are terminal", async t => {
+test("refusal, redirect, timeout, oversized output, ambiguous provider output and bad metering are terminal", async t => {
   const failures = [
     { status: 307 }, { status: 429 }, { status: 503 }, { raw: "x".repeat(65537) }, { raw: "private" },
     { timeout: true },
@@ -281,8 +219,9 @@ test("refusal, redirect, timeout, oversized output, duplicate keys, missing or e
       r => { r.usage = { input_tokens: 9e4, output_tokens: 5, total_tokens: 90005 }; },
       r => { r.usage = { input_tokens: 1, output_tokens: 4097, total_tokens: 4098 }; },
       r => { r.output[0].content[0].type = "refusal"; },
-      r => { r.output[0].content[0].text = "{}"; },
-      r => { r.output[0].content[0].text = r.output[0].content[0].text.replace("{", '{"domain":"duplicate",'); },
+      r => { r.output[0].content[0].text = "x".repeat(24577); },
+      r => { r.output.push(r.output[0]); },
+      r => { r.output[0].content.push(r.output[0].content[0]); },
     ].map(mutate => ({ mutate })),
   ];
   for (const settings of failures) {
@@ -296,6 +235,31 @@ test("refusal, redirect, timeout, oversized output, duplicate keys, missing or e
       },
     }), /^Error: (transport-error|timeout|rejected-response)$/);
     assert.equal(calls.length, 1);
+  }
+});
+
+test("malformed candidate text is metered and isolated without changing subsequent packets", async t => {
+  const expected = makePlan(small, live, now);
+  for (const [text, code] of [
+    ["{}", "invalid-domain-shape"],
+    ["[".repeat(10000) + "]".repeat(10000), "invalid-domain-shape"],
+    ["{", "invalid-candidate-json"],
+    [JSON.stringify(mockDomain(small.packets[0])).replace("{", '{"terms":"private","terms":"duplicate",'),
+      "invalid-domain-shape"],
+    [JSON.stringify(mockDomain(small.packets[0])).replace("{", '{"aliases":"private",'), "invalid-candidate-json"],
+  ]) {
+    const { run, calls } = fixture(t, { mutate: (r, i) => {
+      if (i === 1) r.output[0].content[0].text = text;
+    } });
+    const { responses } = await run();
+    assert.deepEqual(calls, expected.requests.map(r => r.body));
+    const [first, ...later] = responses;
+    assert.equal(first.quarantine.code, code);
+    assert.equal(first.textSha256, hash(text));
+    assert.equal(first.candidate, undefined);
+    assert.equal(first.estimatedMicroUsd, 425);
+    assert(later.every(r => r.candidate && !r.quarantine));
+    assert.doesNotMatch(JSON.stringify(first), /private|duplicate/);
   }
 });
 

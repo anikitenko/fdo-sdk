@@ -57,7 +57,7 @@ export function readSource() {
   const source = JSON.parse(bytes);
   assert.equal(serialize(source), bytes, "Noncanonical knowledge source");
   verifySource(source);
-  for (const row of [...source.domains, ...(source.approval ? [source.approval] : [])])
+  for (const row of [...source.domains, ...(source.exclusions ?? []), ...(source.approval ? [source.approval] : [])])
     assert(!row.origin.model.startsWith("offline"), "Rehearsal cannot be published");
   return source;
 }
