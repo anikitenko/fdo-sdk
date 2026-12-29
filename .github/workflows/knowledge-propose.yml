@@ -7,6 +7,18 @@ on:
         required: true
         options: [mock, live]
         default: mock
+      kind:
+        description: Curated selection or separately budgeted discovery (1024 output tokens)
+        type: choice
+        required: true
+        options: [curated, draft-v1]
+        default: curated
+      topic:
+        description: Choose one topic for draft-v1 only
+        type: choice
+        required: true
+        options: [none, frontend-lifecycle, persistence]
+        default: none
       revision:
         description: Reviewed main commit (40 lowercase hex digits)
         required: true
@@ -33,6 +45,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  KIND: ${{ inputs.kind }}
+  TOPIC: ${{ inputs.topic }}
   MODE: ${{ inputs.mode }}
   REVIEWED_REVISION: ${{ inputs.revision }}
   INPUT_DIGEST: ${{ inputs.digest }}
@@ -127,13 +141,13 @@ jobs:
         with:
           name: candidate
           path: knowledge-candidates
-      - name: Rebuild context and compile candidate in isolation
+      - name: Rebuild evidence and independently validate the selected kind
         env:
           PROPOSAL_DIGEST: ${{ needs.propose.outputs.proposal }}
         run: node scripts/manual/knowledge-proposal.mjs validate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: needs-review
-          path: knowledge-candidates/review/
+          name: ${{ inputs.kind == 'draft-v1' && 'unverified-draft' || 'needs-review' }}
+          path: knowledge-candidates/${{ inputs.kind == 'draft-v1' && 'draft-review' || 'review' }}/
           if-no-files-found: error
           retention-days: 7

@@ -4,7 +4,11 @@ Use this before a selected release only when there is a retrieval gap worth inve
 
 ## What a proposal can change
 
-One response selects one missing alias or phrase from a reviewed vocabulary, a concept, a rule, one of that rule's evidence IDs and optionally a related recipe. A recipe change places the **existing rule text** at the top as a single TypeScript comment. The validator derives paths and bytes itself. It rejects new claims, commands, arbitrary prose, code, cross-concept links, bad citations, ambiguous or already matched queries and unknown fields. It checks the entire combination locally even when individual field values pass the provider schema. Extend vocabulary or add new rule semantics and executable examples through ordinary human review with tests.
+Select `kind` independently of transport `mode` (`mock` or `live`). Use `kind=curated` with `topic=none` for the existing workflow. For discovery select `kind=draft-v1` and exactly one supported topic. The CLI defaults to curated when both selectors are absent. Every other combination fails closed.
+
+**Curated.** One response selects one missing alias or phrase from a reviewed vocabulary, a concept, a rule, one of that rule's evidence IDs and optionally a related recipe. A recipe change places the **existing rule text** at the top as a single TypeScript comment. The validator derives paths and bytes itself. It rejects new claims, commands, arbitrary prose, code, cross-concept links, bad citations, ambiguous or already matched queries and unknown fields. It checks the entire combination locally even when individual field values pass the provider schema. Extend vocabulary or add new rule semantics and executable examples through ordinary human review with tests.
+
+**Draft v1.** The model may propose one original rule, concept or best practice, or abstain. [Discovery review](#discover-one-new-suggestion) produces evidence for human evaluation only. It has its own schema, bounded profile and artifact.
 
 The [workflow](../../.github/workflows/knowledge-propose.yml) has only `workflow_dispatch`, one concurrency group and `contents: read`. Each job checks out main without persisted credentials and checks it against the dispatch SHA. Standard setup can contact GitHub, Node and npm for actions, dependencies and artifacts. The preflight and validation logic runs offline. There is no runner-level network firewall implied by this YAML.
 
@@ -12,9 +16,9 @@ The [workflow](../../.github/workflows/knowledge-propose.yml) has only `workflow
 | --- | --- |
 | `preflight` | Requires the canonical repository, main, attempt 1 and the reviewed revision. Builds from locked dependencies, verifies the authoring API and replays the compiler. Reconstructs the exact local input and checks the reviewed digest. Uploads public context for one day. |
 | `propose` | Fresh runner, no npm install. Recomputes the request and approval digest. Only the protected live step receives a provider key. One direct HTTPS POST or an offline mock. Exports only a bounded candidate envelope for one day and its digest as a job output. |
-| `validate` | Fresh checkout and rebuild without a provider credential. Checks the candidate digest, run, revision, cost, closed schema and linked evidence against independently reconstructed inputs. Typechecks all recipes against the emitted declarations and runs the existing compiler and exact replay in a private temporary checkout. The compiler verifies declaration and runtime export identity, examples, selectors, schema and binding. Checks the resulting retrieval match. Uploads `needs-review` for seven days with `proposal.json`, `report.json` and an at most 8 KiB `changes.patch`. |
+| `validate` | Fresh checkout and rebuild without a provider credential. Checks the candidate digest, run, revision, cost, closed schema and linked evidence against independently reconstructed inputs. For curated proposals it typechecks all recipes against the emitted declarations and runs the existing compiler and exact replay in a private temporary checkout. The compiler verifies declaration and runtime export identity, examples, selectors, schema and binding. Checks the resulting retrieval match. The curated job uploads `needs-review` for seven days with `proposal.json`, `report.json` and an at most 8 KiB `changes.patch`. |
 
-The context contains the reviewed SHA, compiled public grammar, recipes, source selectors and hashes, relevant authoring symbol IDs and kinds, the two linked verified examples (minimal plugin and overlay patterns), four selected SDK source lines and the vocabulary options. Source excerpts and examples come from fixed tracked files. No workspace traversal for prompt content, user records, credentials, logs, private experiments or evaluation data. Never approve a request if the source contains private data. The input digest is SHA-256 of compact JSON containing the fixed endpoint, profile and exact Responses body in that order. The proposal digest covers the compact envelope bytes, including profile, usage, run ID, revision, input digest and candidate. The patch digest covers the raw diff including the provenance record. Hashes bind bytes. Establish authenticity by checking the trusted workflow and run separately.
+The curated context contains the reviewed SHA, compiled public grammar, recipes, source selectors and hashes, relevant authoring symbol IDs and kinds, the two linked verified examples (minimal plugin and overlay patterns), four selected SDK source lines and the vocabulary options. Source excerpts and examples come from fixed tracked files. No workspace traversal for prompt content, user records, credentials, logs, private experiments or evaluation data. Never approve a request if the source contains private data. The input digest is SHA-256 of compact JSON containing the fixed endpoint, profile and exact Responses body in that order. The proposal digest covers the compact envelope bytes, including profile, usage, run ID, revision, input digest and candidate. The patch digest covers the raw diff including the provenance record. Hashes bind bytes. Establish authenticity by checking the trusted workflow and run separately.
 
 ## Offline checks
 
@@ -33,7 +37,7 @@ For an individual offline mock, use a clean checkout with no previous `knowledge
 
 ```sh
 set -eu
-export MODE=mock
+export MODE=mock KIND=curated TOPIC=none
 export REVIEWED_REVISION=$(git rev-parse HEAD)
 node scripts/manual/knowledge-proposal.mjs digest
 # Inspect knowledge-candidates/request.json and enter the printed digest.
@@ -45,7 +49,55 @@ node scripts/manual/knowledge-proposal.mjs validate
 cat knowledge-candidates/review/changes.patch
 ```
 
-The same revision and digest can be dispatched on main with mode `mock` and the other fields empty. Mock artifacts cannot be promoted.
+The same revision and digest can be dispatched on main with mode `mock`, kind `curated`, topic `none` and the live fields empty. Mock artifacts cannot be promoted.
+
+## Discover one new suggestion
+
+Use a clean reviewed checkout and the same build and verification above. For the offline path, run these commands from the repository root in a fresh shell with no previous candidate directory. The source tree must be clean. The separate self-test uses disposable copies and can run while this patch is under review.
+
+```sh
+set -eu
+export MODE=mock KIND=draft-v1 TOPIC=frontend-lifecycle
+export REVIEWED_REVISION=$(git rev-parse HEAD)
+node scripts/manual/knowledge-proposal.mjs digest
+# Inspect knowledge-candidates/request.json including text.format.schema.
+# Enter the printed input digest.
+read -r INPUT_DIGEST
+export INPUT_DIGEST
+node scripts/manual/knowledge-proposal.mjs preflight
+node scripts/manual/knowledge-proposal.mjs mock
+# Enter the proposalDigest printed by the mock step.
+read -r PROPOSAL_DIGEST
+export PROPOSAL_DIGEST
+node scripts/manual/knowledge-proposal.mjs validate
+cat knowledge-candidates/draft-review/review.txt
+```
+
+### Evidence and scope
+
+The [topic catalog](draft-evidence.mjs) selects fixed files and unique line anchors, checks Git bytes, resolves declarations against the verified SDK and reruns the relevant Vitest file during both preparation and independent validation. Only a passing test with the expected path and title qualifies. Results contain no timings, machine paths or raw test reports. Each packet includes the SDK and authoring identity, commit, current topic rules and concept, selected declaration signatures, literal evidence snippets with line ranges, file and snippet hashes, scope and limitations. Both topics use different excerpts of the verified `ex:storage-fixture` example. Typechecking shows how the example uses an API. It cannot establish runtime guarantees.
+
+| Topic | Required citations | Other context and limits |
+| --- | --- | --- |
+| `frontend-lifecycle` | `legacy-owner` and `listener-test` | The older setup helper, one same-key remount on a synthetic target with fake timers, SDK disposal implementation, frontend contract and example wiring. No host-wide promise ordering guarantee. |
+| `persistence` | `write-pump` and `failure-test` | A JSON store flush failure followed by a successful snapshot, mocked writer setup, documented storage lifecycle and example acquisition. No crash or physical durability test. |
+
+### Draft schema and review boundary
+
+[The versioned schema builder](draft-schema.mjs) emits a closed JSON Schema in the reviewed request. The response has `version=draft-v1`, the selected `topic` and a single discriminated `suggestion`. A `rule`, `concept` or `best-practice` supplies a title, novel claim, fixed scope, applicability, existing symbol IDs, two to four citations with individual support explanations, limitation, rationale and an independent behavior test in prose. A `no-suggestion` supplies only its kind and a reason. Only plain English text within the field bounds is accepted. Recipe ideas describe intent. There are no fields for code, paths or edits. Mock examples never constrain the schema to their claims.
+
+[Independent review](draft-review.mjs) checks the approved bytes, reconstructs the packet, validates the schema with Ajv and checks identity, scope, required evidence, normalized duplicates and specific contradiction patterns. Input and proposal digests bind the full evidence and rate profile. A second run cannot reuse the first run's live approval. The CLI requires `PROPOSAL_DIGEST` even for an offline draft. Replaying a live draft locally requires the original inputs before expiry. Copy the trusted run's candidate as `knowledge-candidates/proposal.json` and validate with the recorded digest and no key.
+
+The seven-day `unverified-draft` artifact contains only `draft.json`, `provenance.json` and `review.txt`. Match their exact SHA-256 values to `proposalDigest`, `provenanceSha256` and `reviewSha256` from the trusted validation log before reading. Provenance links the scope, source revision, SDK identity, model, run ID, packet, selector hashes and proposal to the review. A result is either `no-suggestion` or `unverified-needs-human-review`. No patch is generated. The curated promotion command rejects draft mode and draft envelopes.
+
+### Example decisions and route to release
+
+- **Frontend.** The legacy helper replaces one owned click listener and clears a pending timeout in this example. Inspect the actual cleanup loop and timer assertions. Try a new regression with a counter per mount and advance time *before* disposing the second mount. Only the second timer should fire. The same citations cannot establish that the SDK host awaits every async cleanup before remount. The helper attaches rejection handling and continues. The stronger claim is rejected.
+- **Persistence.** A successful later write does not change an earlier failed barrier. Investigate whether the current guidance already covers this. Hold two observers on the failed batch, complete another write and check both earlier results. A reviewer may decide the documentation is already sufficient and close the draft.
+
+Text filters can miss paraphrased contradictions or reject useful suggestions. Humans decide whether evidence actually entails each claim, the scope is precise, exceptions matter, the independent test would fail for a real regression and the change adds value. Treat all model prose as inert, untrusted review material. Never execute it or feed it to promotion.
+
+For an accepted idea, a maintainer writes a conventional knowledge PR from current main, citing the reviewed evidence and adding the independent regression. Author canonical grammar or recipe changes by hand. Keep private draft artifacts out of Git and npm. Changes outside the accepted schema require separate contract review. Run the [compiler and normal SDK gates](../knowledge/README.md), including topic regressions and exact archive checks. After review and merge, deterministic compilation and SDK CI verify the committed source. Check the release-please 1.17.0 PR on its exact version-bumped head and archive before normal publication. Discovery never triggers a release.
 
 ## GitHub and provider setup for a future live run
 
@@ -64,9 +116,11 @@ The [Responses API](https://developers.openai.com/api/reference/resources/respon
 | Limit | Enforcement |
 | --- | --- |
 | Request | At most 40,960 UTF-8 bytes of serialized JSON. Reserve one token per byte plus 8,192 for framing against a 49,152 input token budget. This is a conservative local estimate. The server computes actual tokens. |
-| Response | `max_output_tokens=512` including reasoning, 65,536 response bytes, 512 candidate bytes. Require a single completed assistant text, matching model and tier and consistent integer `usage.input_tokens`, `output_tokens` and `total_tokens`. Reject excess usage after receipt. |
+| Curated response | `max_output_tokens=512` including reasoning, 65,536 response bytes, 512 candidate bytes. Require a single completed assistant text, matching model and tier and consistent integer `usage.input_tokens`, `output_tokens` and `total_tokens`. Reject excess usage after receipt. |
 | Attempts | One non-pooled Node HTTPS POST with a 45 second abort signal. No redirects, retries, follow-up or resume. The exclusive attempt marker is claimed before sending. Attempt 2 and later are denied even on fresh runners. Another dispatch has a different run ID and needs fresh approval. |
-| Budget | Require `ceil((49152 × inputNanoUsd + 512 × outputNanoUsd) / 1000) ≤ maxMicroUsd ≤ 10000`. Estimate reported usage with the same formula and actual counts. Integer micro-USD round upward. Expiry must be in the next 24 hours and remain valid through validation and local replay. |
+| Curated budget | Require `ceil((49152 × inputNanoUsd + 512 × outputNanoUsd) / 1000) ≤ maxMicroUsd ≤ 10000`. Estimate reported usage with the same formula and actual counts. Integer micro-USD round upward. Expiry must be in the next 24 hours and remain valid through validation and local replay. |
+
+**Separate draft-v1 profile.** Selecting this kind changes the input digest and requires its own exact approval. The request cap, input reserve, timeout, one attempt, 65,536-byte response cap and USD 0.01 ceiling stay fixed. The output budget is 1,024 tokens with 3,072 candidate bytes, 6,144 envelope bytes and 32,768 review text bytes. Require `ceil((49152 × inputNanoUsd + 1024 × outputNanoUsd) / 1000) ≤ maxMicroUsd ≤ 10000`. Inspect the kind, topic, packet, schema and recalculated bound before any dispatch. Reject a missing rate or a ceiling that cannot cover this profile. No automatic increase, retry or fallback to another kind.
 
 The ceiling is a client admission rule at the approved rates. It cannot cap a provider invoice, cancel completed work, guarantee a token estimate, prevent external use of a key or prove exactly-once processing at the provider. Timeout, rejection, lost output or runner failure may still incur cost. A missing usage record is unknown spend. Reconcile with the provider before considering another approval. Logs contain bounded metadata and outcomes, never raw provider errors or headers. Inspect the job that failed, check the ref, inputs, clean checkout and expiry and reproduce offline. Never enable debug logging with the key.
 
@@ -77,7 +131,7 @@ The ceiling is a client admission rule at the approved rates. It cannot cap a pr
 1. Use a fresh trusted checkout detached at the latest reviewed `origin/main`. Repeat the offline build and checks above, preferably on the same Linux toolchain as Actions. In a keyless shell set the exact model and read the verified rate triple and Unix expiry in seconds. For the smoke the last field must be `10000` or lower. There is no default rate.
 
 ```sh
-export MODE=live MODEL=gpt-6-luna
+export MODE=live MODEL=gpt-6-luna KIND=curated TOPIC=none
 export REVIEWED_REVISION=$(git rev-parse HEAD)
 # Enter inputNanoUsd,outputNanoUsd,maxMicroUsd as one comma-separated line.
 read -r RATE
@@ -86,11 +140,11 @@ export RATE EXPIRES
 node scripts/manual/knowledge-proposal.mjs digest
 ```
 
-2. Inspect all of `knowledge-candidates/request.json` locally. Review the revision, exact body, model, limits, rates, maximum estimate, expiry and printed digest with the approver. Record the quote source and review outside the package. Dispatch **SDK knowledge proposal** on main with `mode=live`, `revision`, `digest`, `model`, `rate`, `expires` exactly as reviewed. No other event starts it.
+2. For a separately approved discovery smoke, replace the curated selectors above with `KIND=draft-v1` and one supported `TOPIC` before generating the digest. Inspect all of `knowledge-candidates/request.json` locally. Review the revision, exact body, model, limits, rates, maximum estimate, expiry and printed digest with the approver. Record the quote source and review outside the package. Dispatch **SDK knowledge proposal** on main with `mode=live`, `kind`, `topic`, `revision`, `digest`, `model`, `rate`, `expires` exactly as reviewed. No other event starts it.
 3. After preflight and **before approving the waiting job**, the environment administrator sets `KNOWLEDGE_APPROVAL` to `<decimal GitHub run ID>:<reviewed input SHA-256>` in the live environment. Use the ID from the run URL, not the run number. Verify the repository, workflow revision, main head, public-context artifact, digest and cost again. An independent reviewer approves that deployment only. Remove the variable immediately after the job finishes or is cancelled.
 4. Inspect usage, estimated cost and validation outcome. Reconcile project billing. End the smoke here. Success grants no right to merge or promote.
 
-## Second decision and exact local promotion
+## Second decision and exact local promotion for curated proposals only
 
 A second maintainer reviews the successful validate job from the canonical main run, the candidate, evidence, rule scope, recipe relevance, ambiguity and retrieval regressions. Reject poor suggestions. Record explicit approval of the **revision, run ID, input SHA-256, proposal SHA-256 and patch SHA-256** using the trusted run logs. Never derive approval from values in an untrusted download. No automated PR writer is assumed.
 
@@ -98,7 +152,7 @@ Use a fresh disposable clone of the canonical repository with normal Git setting
 
 ```sh
 set -eu
-export MODE=live MODEL=gpt-6-luna
+export MODE=live MODEL=gpt-6-luna KIND=curated TOPIC=none
 # Enter the original rate triple, expiry, revision, input, proposal and patch hashes in order.
 read -r RATE
 read -r EXPIRES

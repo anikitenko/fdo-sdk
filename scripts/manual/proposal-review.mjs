@@ -8,6 +8,8 @@ import path from "node:path";
 import { regularFile } from "../lib/package-path.mjs";
 import { sha256Buffer } from "../lib/authoring-api-lib.mjs";
 import { matchConcepts, serialize, verifyKnowledge } from "../lib/knowledge.mjs";
+import { draftPacket } from "./draft-evidence.mjs";
+import { isDraft } from "./draft-schema.mjs";
 import { choices, envelope, hash, prepare } from "./proposal-contract.mjs";
 
 const read = file => fs.readFileSync(regularFile(".", file), "utf8");
@@ -28,13 +30,14 @@ function tracked(file) {
   return bytes;
 }
 
-export function publicContext() {
+export function publicContext(env = {}) {
   const revision = cleanRevision();
   verifyKnowledge(process.cwd());
   const bundle = JSON.parse(read("dist/knowledge.json"));
   const api = JSON.parse(read("dist/authoring-api.json"));
   tracked(grammarPath);
   for (const { id, source } of bundle.recipes) assert(tracked(recipePath(id)) === source);
+  if (isDraft(env)) return draftPacket(env.TOPIC, revision, bundle, api, tracked, read);
   const examples = [
     ["ex:minimal-plugin", "examples/fixtures/minimal-plugin.fixture.ts"],
     ["ex:overlay-patterns", "examples/13-overlay-patterns.ts"],
@@ -63,6 +66,7 @@ const diffArgs = ["diff", "--binary", "--full-index", "--no-color", "--no-ext-di
   "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", "--diff-algorithm=myers"];
 
 export function validateProposal(request, proposal) {
+  assert(!request.profile.kind && !proposal.profile?.kind, "Curated proposals only");
   assert.deepEqual(envelope(request, proposal.candidate, proposal.runId, proposal.usage), proposal);
   const { conceptId, term, ruleId, evidenceId, recipeId } = proposal.candidate;
   const { bundle } = JSON.parse(request.body.input);
@@ -93,7 +97,8 @@ export function validateProposal(request, proposal) {
 }
 
 export function review(env, proposal) {
-  const request = prepare(publicContext(), env);
+  assert(!isDraft(env));
+  const request = prepare(publicContext(env), env);
   assert(request.revision === env.REVIEWED_REVISION && request.digest === env.INPUT_DIGEST);
   const { changes, provenance } = validateProposal(request, proposal);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-proposal-"));
@@ -125,6 +130,7 @@ export function review(env, proposal) {
 
 // Second approval is local and explicit. Never apply the downloaded patch.
 export function promote(env, proposal, artifact, reportBytes) {
+  assert(!isDraft(env) && proposal.status === "needs-review" && !proposal.profile?.kind, "Curated proposals only");
   assert.equal(env.MODE, "live");
   assert.equal(env.APPROVE_PROPOSAL, hash(proposal));
   assert.equal(env.REVIEWED_REVISION, cleanRevision());

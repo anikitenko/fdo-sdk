@@ -60,7 +60,7 @@ export async function propose(context, env, send = https.request, timeout = Abor
   try {
     const bytes = await post(JSON.stringify(request.body), key, send, signal);
     outcome = "rejected-response";
-    const response = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
+    const response = JSON.parse(new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes));
     assert(response.object === "response" && response.model === profile.model && response.service_tier === "default");
     billing = meter(profile, response.usage);
     assert(response.status === "completed" && response.error === null && response.incomplete_details === null);
@@ -70,10 +70,9 @@ export async function propose(context, env, send = https.request, timeout = Abor
       message.status === "completed" && Array.isArray(message.content) && message.content.length === 1);
     const [content] = message.content;
     assert(content.type === "output_text" && typeof content.text === "string");
-    assert(Buffer.byteLength(content.text) <= limits.candidateBytes);
+    assert(Buffer.byteLength(content.text) <= profile.limits.candidateBytes);
     const data = JSON.parse(content.text);
-    // No duplicate keys, escaped spellings or non-string fields. Only the
-    // closed vocabulary (which contains no escapes) can pass both checks.
+    // Both schemas disallow escaped punctuation. Reject duplicate keys and alternate spellings.
     const proposal = envelope(request, data, runId, response.usage);
     assert(JSON.stringify(data) === content.text.replace(/"[^"]*"|\s+/g, s => s.startsWith('"') ? s : ""));
     return proposal;

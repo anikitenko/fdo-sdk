@@ -5,7 +5,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { regularFile } from "../lib/package-path.mjs";
-import { hash, limits, mock, prepare } from "./proposal-contract.mjs";
+import { isDraft } from "./draft-schema.mjs";
+import { draftLimits, hash, limits, mock, prepare } from "./proposal-contract.mjs";
 
 const root = "knowledge-candidates";
 const write = (name, bytes) => fs.writeFileSync(root + "/" + name, bytes, { flag: "wx", mode: 0o600 });
@@ -33,13 +34,13 @@ let metadata = {};
 async function main() {
   assert(!extra.length);
   if (command === "self-test") {
-    execFileSync(process.execPath, ["--test", fileURLToPath(new URL("proposal-tests.mjs", import.meta.url))],
-      { stdio: "inherit" });
+    const tests = ["proposal-tests.mjs", "draft-tests.mjs"].map(file => fileURLToPath(new URL(file, import.meta.url)));
+    execFileSync(process.execPath, ["--test", ...tests], { stdio: "inherit" });
     return;
   }
   if (command === "digest" || command === "preflight") {
     const { publicContext } = await import("./proposal-review.mjs");
-    const context = publicContext();
+    const context = publicContext(env);
     const { revision, profile, body, digest } = prepare(context, env);
     if (command === "preflight") {
       assert(revision === env.REVIEWED_REVISION && digest === env.INPUT_DIGEST);
@@ -62,6 +63,7 @@ async function main() {
     metadata = { revision, model: profile.model, digest };
     const result = command === "mock" ? mock(request) :
       await (await import("./proposal-transport.mjs")).propose(context, env);
+    if (isDraft(env)) assert(Buffer.byteLength(JSON.stringify(result)) <= draftLimits.proposalBytes);
     save("proposal.json", result);
     const proposalDigest = hash(result);
     console.log(JSON.stringify({ ...metadata, proposalDigest, usage: result.usage,
@@ -71,9 +73,22 @@ async function main() {
   }
   if (command === "validate") {
     if (env.GITHUB_ACTIONS) assert(env.PROPOSAL_DIGEST && env.GITHUB_SHA === env.REVIEWED_REVISION);
-    const proposal = canonicalJson(read("proposal.json", 4096, env.PROPOSAL_DIGEST));
+    const draft = isDraft(env);
+    if (draft) assert(env.PROPOSAL_DIGEST);
+    const proposal = canonicalJson(read("proposal.json", draft ? draftLimits.proposalBytes : 4096, env.PROPOSAL_DIGEST));
     if (env.GITHUB_ACTIONS) {
       if (env.MODE === "live") assert(proposal.runId === env.GITHUB_RUN_ID);
+    }
+    if (draft) {
+      const { reviewDraft } = await import("./draft-review.mjs");
+      const { text, provenance } = reviewDraft(env, proposal);
+      fs.mkdirSync(root + "/draft-review", { mode: 0o700 });
+      save("draft-review/draft.json", proposal);
+      save("draft-review/provenance.json", provenance);
+      write("draft-review/review.txt", text);
+      const { status, inputDigest, proposalDigest, reviewSha256 } = provenance;
+      console.log(JSON.stringify({ status, inputDigest, proposalDigest, reviewSha256, provenanceSha256: hash(provenance) }));
+      return;
     }
     const { review } = await import("./proposal-review.mjs");
     const { patch, report } = review(env, proposal);
@@ -85,7 +100,7 @@ async function main() {
     return;
   }
   if (command === "promote") {
-    assert(!env.GITHUB_ACTIONS);
+    assert(!env.GITHUB_ACTIONS && !isDraft(env));
     assert(env.APPROVE_PROPOSAL && env.APPROVE_PATCH);
     const proposal = read("review/proposal.json", 4096, env.APPROVE_PROPOSAL);
     const patch = read("review/changes.patch", 8192, env.APPROVE_PATCH);
