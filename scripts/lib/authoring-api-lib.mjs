@@ -1,3 +1,4 @@
+import { regularFile } from "./package-path.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -42,6 +43,7 @@ function collectPackageContentFiles(packageRoot) {
   }
 
   const walk = (dir) => {
+    if (!fs.lstatSync(dir).isDirectory()) throw Error("Invalid dist directory");
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       const abs = path.join(dir, entry.name);
@@ -49,7 +51,7 @@ function collectPackageContentFiles(packageRoot) {
         walk(abs);
         continue;
       }
-      if (!entry.isFile()) continue;
+      if (!entry.isFile()) throw Error("Nonregular dist file: " + abs);
       const rel = normalizePosixPath(path.relative(packageRoot, abs));
       if (EXCLUDED_CONTENT_FILES.has(rel)) continue;
       if (rel.endsWith(".map")) continue;
@@ -78,7 +80,7 @@ export function computeContentsSha256(packageRoot) {
   const files = collectPackageContentFiles(packageRoot);
   const hash = crypto.createHash("sha256");
   for (const rel of files) {
-    const fileHash = sha256File(path.join(packageRoot, rel));
+    const fileHash = sha256File(regularFile(packageRoot, rel));
     hash.update(`${rel}\0${fileHash}\n`);
   }
   return hash.digest("hex");

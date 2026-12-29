@@ -1,0 +1,493 @@
+{
+  "sources": {
+    "init": [
+      "src/PluginRegistry.ts",
+      "member:PluginRegistry.assertSynchronousInit"
+    ],
+    "metadata": [
+      "docs/SAFE_PLUGIN_AUTHORING.md",
+      "heading:Metadata Rules"
+    ],
+    "render": [
+      "docs/RENDER_RUNTIME_CONTRACT.md",
+      "heading:Supported Lifecycle Contract"
+    ],
+    "cleanup": [
+      "docs/SAFE_PLUGIN_AUTHORING.md",
+      "heading:Plugin Resource Cleanup and Messaging"
+    ],
+    "setup": [
+      "docs/RENDER_RUNTIME_CONTRACT.md",
+      "heading:Runtime Safety Rules"
+    ],
+    "teardown": [
+      "dist/dom-authoring-contract.json",
+      "pointer:/lifecycle"
+    ],
+    "host": [
+      "docs/RENDER_RUNTIME_CONTRACT.md",
+      "heading:Iframe UI Runtime"
+    ],
+    "hostDeclaration": [
+      "dist/@types/ambient/fdo-host.d.ts",
+      "line:createBackendReq:"
+    ],
+    "validation": [
+      "Assistant.md",
+      "heading:Handler Model"
+    ],
+    "failure": [
+      "src/PluginRegistry.ts",
+      "member:PluginRegistry.callHandler"
+    ],
+    "async": [
+      "docs/AUTHORING_COMPONENTS.md",
+      "heading:Async Action Button"
+    ],
+    "text": [
+      "docs/RENDER_RUNTIME_CONTRACT.md",
+      "heading:Trusted Markup vs Safe Text"
+    ],
+    "store": [
+      "docs/SAFE_PLUGIN_AUTHORING.md",
+      "heading:Acquiring Plugin Stores"
+    ],
+    "grants": [
+      "docs/SAFE_PLUGIN_AUTHORING.md",
+      "heading:Capability Grants (Host-Managed)"
+    ],
+    "storage": [
+      "docs/SAFE_PLUGIN_AUTHORING.md",
+      "heading:Storage Rules"
+    ],
+    "flush": [
+      "docs/SAFE_PLUGIN_AUTHORING.md",
+      "heading:Persistent Storage Lifecycle"
+    ],
+    "preview": [
+      "dist/dom-authoring-contract.json",
+      "pointer:/preview"
+    ],
+    "memory": [
+      "src/StoreDefault.ts",
+      "line:persistent: false"
+    ],
+    "snapshot": [
+      "src/StoreJson.ts",
+      "line:pending = { snapshot, revision:"
+    ],
+    "barrier": [
+      "src/StoreJson.ts",
+      "line:if (barrier.revision <= completed)"
+    ],
+    "entry": [
+      "src/index.ts",
+      "line:PluginRegistry.registerPlugin(this)"
+    ],
+    "dispatch": [
+      "src/Communicator.ts",
+      "member:Communicator.registerEventHandlers"
+    ],
+    "binding": [
+      "src/utils/renderOnLoad.ts",
+      "line:const result = __fdoHandlers[binding.handler]"
+    ],
+    "initializer": [
+      "src/utils/renderOnLoad.ts",
+      "line:const result = __fdoSetup()"
+    ]
+  },
+  "grammar": [
+    {
+      "id": "sync-init",
+      "subject": "sym:.:FDO_SDK#init",
+      "relation": "must",
+      "when": "always",
+      "text": "Instantiate the plugin once at the entrypoint with the host port ready. The base constructor registers it. The host calls synchronous init(). A thenable fails initialization.",
+      "evidence": [
+        "entry",
+        "init"
+      ]
+    },
+    {
+      "id": "metadata",
+      "subject": "sym:.:FDO_SDK#init",
+      "relation": "must",
+      "when": "always",
+      "text": "Provide name, version, author, description and a valid Blueprint v6 icon in metadata. Prefer a stable id.",
+      "evidence": [
+        "metadata"
+      ]
+    },
+    {
+      "id": "sync-render",
+      "subject": "sym:.:FDO_SDK#render",
+      "relation": "must",
+      "when": "always",
+      "text": "Override render and optionally renderOnLoad. Return synchronously. The SDK owns serializeRender and serializeRenderOnLoad.",
+      "evidence": [
+        "render"
+      ]
+    },
+    {
+      "id": "backend-cleanup",
+      "subject": "sym:.:FDO_SDK#onDispose",
+      "relation": "should",
+      "when": "always",
+      "text": "Register backend cleanup with onDispose or trackResource.",
+      "evidence": [
+        "cleanup"
+      ]
+    },
+    {
+      "id": "self-contained",
+      "subject": "sym:.:defineRenderOnLoadActions",
+      "relation": "must",
+      "when": "always",
+      "text": "Serialized setup receives no arguments. A bound handler receives { event, element, window, document }. Both run in the iframe without backend closures or imports. Use SDK bindings for user actions and type=\"button\" for non-submit buttons.",
+      "evidence": [
+        "setup",
+        "initializer",
+        "binding",
+        "async"
+      ]
+    },
+    {
+      "id": "teardown",
+      "subject": "sym:.:defineRenderOnLoadActions",
+      "relation": "must",
+      "when": "always",
+      "text": "Choose a stable key unique to the view. Return cleanup from setup. The host must retain and call the initializer cleanup or dispose the key before replacing markup, then initialize the new elements. Same-key initialization and pagehide also clean up.",
+      "evidence": [
+        "teardown",
+        "initializer"
+      ]
+    },
+    {
+      "id": "host-message",
+      "subject": "sym:.:PluginRegistry#registerHandler",
+      "relation": "must",
+      "when": "always",
+      "text": "Register an explicit nonempty application handler name in backend init. In the iframe use the host-provided window.createBackendReq('UI_MESSAGE', {handler, content}) with that exact name and explicit content. Never rely on defaults or derive the handler from untrusted input.",
+      "evidence": [
+        "render",
+        "host",
+        "hostDeclaration",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "validate",
+      "subject": "sym:.:PluginRegistry#registerHandler",
+      "relation": "must",
+      "when": "always",
+      "text": "Communicator passes payload.content to the registered handler. Require a nonempty, recognized intent and validate its data before acting. Reject missing or malformed input. Return an explicit success payload.",
+      "evidence": [
+        "validation",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "null-result",
+      "subject": "sym:.:PluginRegistry#registerHandler",
+      "relation": "must",
+      "when": "always",
+      "text": "Validate the exact expected success payload. Treat null, malformed replies, rejection and host errors including {success:false,error} as failures. Ordinary missing or throwing handlers can yield null. Avoid inherited object names such as toString and reserved diagnostics handlers.",
+      "evidence": [
+        "dispatch",
+        "failure"
+      ]
+    },
+    {
+      "id": "late-response",
+      "subject": "sym:.:defineRenderOnLoadActions",
+      "relation": "should",
+      "when": "always",
+      "text": "For custom asynchronous UI, ignore completions after disposal or a newer request. This is application logic.",
+      "evidence": [
+        "async",
+        "teardown"
+      ]
+    },
+    {
+      "id": "duplicate",
+      "subject": "sym:.:defineRenderOnLoadActions",
+      "relation": "should",
+      "when": "always",
+      "text": "Guard repeated submissions during pending work. Show pending, success and retryable error states.",
+      "evidence": [
+        "async"
+      ]
+    },
+    {
+      "id": "safe-text",
+      "subject": "sym:.:FDO_SDK#render",
+      "relation": "must",
+      "when": "always",
+      "text": "Use textContent for untrusted iframe data. Keep dynamic text out of trusted HTML slots.",
+      "evidence": [
+        "text",
+        "render"
+      ]
+    },
+    {
+      "id": "store-phase",
+      "subject": "sym:.:PluginRegistry#useStore",
+      "relation": "forbid",
+      "when": "always",
+      "text": "Do not acquire a store in a field initializer. Acquire it in init after metadata is available.",
+      "evidence": [
+        "store"
+      ]
+    },
+    {
+      "id": "grants",
+      "subject": "sym:.:PluginRegistry#useStore",
+      "relation": "requiresGrant",
+      "when": "json",
+      "grants": [
+        "storage",
+        "storage.json"
+      ],
+      "text": "The host must grant both capabilities for JSON storage.",
+      "evidence": [
+        "grants"
+      ]
+    },
+    {
+      "id": "root",
+      "subject": "sym:.:PluginRegistry#useStore",
+      "relation": "requiresConfiguration",
+      "when": "json",
+      "text": "The host configures a storage root with PluginRegistry.configureStorage({rootDir}) or FDO_SDK_STORAGE_ROOT.",
+      "evidence": [
+        "storage"
+      ]
+    },
+    {
+      "id": "declare",
+      "subject": "sym:.:PluginRegistry#useStore",
+      "relation": "should",
+      "when": "json",
+      "text": "Declare expected capabilities via declareCapabilities(). Host grants are separate.",
+      "evidence": [
+        "grants"
+      ]
+    },
+    {
+      "id": "fallback",
+      "subject": "sym:.:PluginRegistry#useStore",
+      "relation": "should",
+      "when": "json",
+      "text": "Handle unavailable JSON storage explicitly. Label a memory fallback session-only even if its flush resolves.",
+      "evidence": [
+        "memory",
+        "store",
+        "storage"
+      ]
+    },
+    {
+      "id": "flush",
+      "subject": "sym:.:StoreLifecycle#flush",
+      "relation": "must",
+      "when": "json",
+      "text": "For persistent acknowledgement require capabilities.persistent === true and callable flush before mutation. Await flush and handle rejection. The memory store also has flush. JSON flush covers a revision and may write a newer coalesced snapshot.",
+      "evidence": [
+        "flush",
+        "memory",
+        "barrier",
+        "snapshot"
+      ]
+    },
+    {
+      "id": "retry",
+      "subject": "sym:.:StoreLifecycle#flush",
+      "relation": "should",
+      "when": "json",
+      "text": "Retain the latest desired value on failure. Retry only the current intent via a new mutation and flush. A later full snapshot can recover.",
+      "evidence": [
+        "flush",
+        "snapshot"
+      ]
+    },
+    {
+      "id": "set-only",
+      "subject": "sym:.:StoreType#set",
+      "relation": "forbid",
+      "when": "json",
+      "text": "Never acknowledge durability from set alone or acknowledge a superseded value. Serialize all writes per key through flush or track the latest attempt across all writers and acknowledge only that attempt after its barrier.",
+      "evidence": [
+        "flush",
+        "snapshot",
+        "barrier"
+      ]
+    },
+    {
+      "id": "preview",
+      "subject": "sym:.:FDO_SDK#render",
+      "relation": "forbid",
+      "when": "static-preview",
+      "text": "Keep the static preview representation markup-only. Exclude event handlers, controller mounting and backend execution from the preview. Live views can bind actions separately.",
+      "evidence": [
+        "preview"
+      ]
+    }
+  ],
+  "concepts": [
+    {
+      "id": "lifecycle",
+      "aliases": [
+        "lifecycle",
+        "init",
+        "metadata",
+        "render",
+        "renderonload",
+        "disposal"
+      ],
+      "ruleIds": [
+        "sync-init",
+        "metadata",
+        "sync-render",
+        "backend-cleanup"
+      ],
+      "symbolIds": [
+        "sym:.:FDOInterface",
+        "sym:.:PluginMetadata",
+        "sym:.:FDO_SDK"
+      ],
+      "exampleIds": [
+        "ex:minimal-plugin"
+      ],
+      "recipeIds": [
+        "lifecycle"
+      ],
+      "phrases": [
+        "plugin entrypoint",
+        "create plugin",
+        "plugin class",
+        "plugin initialization"
+      ]
+    },
+    {
+      "id": "bridge",
+      "aliases": [
+        "bridge",
+        "registerhandler",
+        "createbackendreq",
+        "ui-message"
+      ],
+      "ruleIds": [
+        "host-message",
+        "validate",
+        "null-result"
+      ],
+      "symbolIds": [
+        "sym:.:PluginRegistry",
+        "sym:.:UIMessageRequest",
+        "sym:.:UIMessageResponse"
+      ],
+      "exampleIds": [],
+      "recipeIds": [
+        "bridge"
+      ],
+      "phrases": [
+        "backend requests",
+        "message handler",
+        "validate payload",
+        "backend handler"
+      ]
+    },
+    {
+      "id": "frontend",
+      "aliases": [
+        "frontend",
+        "teardown",
+        "definerenderonloadactions"
+      ],
+      "ruleIds": [
+        "self-contained",
+        "teardown",
+        "duplicate",
+        "late-response",
+        "safe-text"
+      ],
+      "symbolIds": [
+        "sym:.:defineRenderOnLoadActions",
+        "sym:.:disposeRenderOnLoadActions",
+        "sym:.:FDO_SDK"
+      ],
+      "exampleIds": [
+        "ex:overlay-patterns"
+      ],
+      "recipeIds": [
+        "setup"
+      ],
+      "phrases": [
+        "interactive ui",
+        "pending action",
+        "duplicate submission",
+        "iframe setup",
+        "ui rendering"
+      ]
+    },
+    {
+      "id": "persistence",
+      "aliases": [
+        "storage",
+        "persistent",
+        "persistence",
+        "usestore",
+        "flush",
+        "storejson"
+      ],
+      "ruleIds": [
+        "store-phase",
+        "grants",
+        "root",
+        "declare",
+        "fallback",
+        "flush",
+        "retry",
+        "set-only"
+      ],
+      "symbolIds": [
+        "sym:.:PluginRegistry",
+        "sym:.:PluginCapability",
+        "sym:.:StoreType",
+        "sym:.:StoreLifecycle",
+        "sym:.:StoreWithLifecycle"
+      ],
+      "exampleIds": [],
+      "recipeIds": [
+        "flush"
+      ],
+      "phrases": [
+        "json store",
+        "save settings",
+        "retry save",
+        "failed save",
+        "session-only fallback",
+        "save theme"
+      ]
+    },
+    {
+      "id": "preview",
+      "aliases": [
+        "preview"
+      ],
+      "ruleIds": [
+        "preview",
+        "safe-text"
+      ],
+      "symbolIds": [
+        "sym:.:FDO_SDK"
+      ],
+      "exampleIds": [],
+      "recipeIds": [],
+      "phrases": [
+        "static markup preview",
+        "preview markup"
+      ]
+    }
+  ]
+}

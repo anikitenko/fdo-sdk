@@ -39,32 +39,15 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           cache: npm
 
-      - name: Debug OIDC claims
-        shell: bash
-        run: |
-          set -euo pipefail
-          TOKEN_JSON="$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org")"
-          ID_TOKEN="$(node -e 'const fs=require("fs");const data=JSON.parse(fs.readFileSync(0,"utf8"));process.stdout.write(data.value||"")' <<< "$TOKEN_JSON")"
-          node -e '
-            const token = process.argv[1];
-            const payload = token.split(".")[1];
-            const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-            const out = {
-              iss: decoded.iss,
-              aud: decoded.aud,
-              sub: decoded.sub,
-              repository: decoded.repository,
-              job_workflow_ref: decoded.job_workflow_ref,
-              ref: decoded.ref
-            };
-            console.log(JSON.stringify(out, null, 2));
-          ' "$ID_TOKEN"
-
       - run: npm ci
       - run: npm test
       - run: npm run test:examples
       - run: npm run build
-      - run: npm run verify:pack
+      - run: npm run verify:docs
+      - run: npm run verify:types:local
+      - run: npm run verify:types:pack
+      - run: npm run verify:knowledge
+      - run: npm run test:knowledge
       - name: Pack and verify exact release tarball
         id: pack-release
         shell: bash
@@ -74,6 +57,7 @@ jobs:
           mkdir -p "${RELEASE_DIR}"
           TARBALL_NAME="$(npm pack --ignore-scripts --pack-destination "${RELEASE_DIR}" | tail -n 1)"
           TARBALL_PATH="${RELEASE_DIR}/${TARBALL_NAME}"
+          sha256sum "${TARBALL_PATH}" > "${RELEASE_DIR}/archive.sha256"
           node scripts/generate-authoring-api.mjs \
             --skip-example-check \
             --stamp-from dist/authoring-api.json \
@@ -84,6 +68,8 @@ jobs:
             --manifest "${RELEASE_DIR}/authoring-api.json" \
             --require-tarball-sha256 \
             --check-prompt Assistant.md
+          node scripts/verify-authoring-release.mjs --tarball "${TARBALL_PATH}"
+          sha256sum --check "${RELEASE_DIR}/archive.sha256"
           cp dist/authoring-api.schema.json "${RELEASE_DIR}/authoring-api.schema.json"
           echo "tarball_path=${TARBALL_PATH}" >> "${GITHUB_OUTPUT}"
       - name: Upload Authoring API Release Artifact
@@ -101,6 +87,8 @@ jobs:
           echo "workflow_ref=${GITHUB_WORKFLOW_REF}"
           echo "tarball=${{ steps.pack-release.outputs.tarball_path }}"
           npm config get registry
+      - name: Confirm the verified bytes before publication
+        run: sha256sum --check "${RUNNER_TEMP}/fdo-release/archive.sha256"
       - run: npm publish "${{ steps.pack-release.outputs.tarball_path }}" --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}

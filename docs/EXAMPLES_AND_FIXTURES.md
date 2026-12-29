@@ -13,8 +13,8 @@ If you are starting a new plugin, prefer the fixture set under `examples/fixture
    Use when you need deterministic render fallback behavior.
    It demonstrates `@handleError`, real `UI_MESSAGE` handler invocation, and runtime-safe fallback UI without extra UI abstraction.
 3. `examples/fixtures/storage-plugin.fixture.ts`
-   Use when you need plugin-scoped storage with graceful JSON-store handling.
-   It demonstrates backend storage handlers, session fallback when JSON storage is unavailable, and UI_MESSAGE-driven storage actions instead of a static snapshot only.
+   Use this fixture for store acquisition, session fallback and message routing only.
+   Its handlers queue mutations without awaiting a write. For persistent acknowledgement, follow the [flush recipe](./SDK_KNOWLEDGE.md#confirming-a-save).
 4. `examples/fixtures/operator-kubernetes-plugin.fixture.ts`
    Use when building a `kubectl`-style operator plugin.
    It demonstrates the current curated operator pattern: declare preset capabilities, build validated operator/workflow envelopes in backend code, fetch them through `UI_MESSAGE`, and send them through the host privileged-action path.

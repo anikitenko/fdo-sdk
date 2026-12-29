@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { canonicalPath, regularFile } from "./package-path.mjs";
 
 export function normalizeRelativePath(value) {
-  return String(value).replace(/^[./]+/, "");
+  return canonicalPath(value.replace(/^\.\//, ""));
 }
 
 export function fail(message) {
@@ -31,7 +32,7 @@ export function parsePackJson(output) {
 
 export function extractPackFilePaths(packResult) {
   const files = Array.isArray(packResult?.files)
-    ? packResult.files.map((entry) => entry.path).filter(Boolean)
+    ? packResult.files.map((entry) => canonicalPath(entry.path))
     : [];
 
   if (files.length === 0) {
@@ -69,9 +70,11 @@ export function verifyDeclaredTypePathsExist(pkgJson, projectRoot = process.cwd(
     fail(`declared types file does not exist: ${rootTypes}`);
   }
 
+  regularFile(projectRoot, rootTypes);
   if (!fs.existsSync(exportTypesAbsPath)) {
     fail(`declared export types file does not exist: ${exportTypes}`);
   }
+  regularFile(projectRoot, exportTypes);
 }
 
 export function verifyTypeArtifactsExist(projectRoot = process.cwd()) {
@@ -107,6 +110,13 @@ export function verifyTypeArtifactsExist(projectRoot = process.cwd()) {
 }
 
 export function verifyPackFileList(files) {
+  const seen = new Set();
+  for (const file of files) {
+    canonicalPath(file);
+    const key = file.toLowerCase();
+    if (seen.has(key)) fail("duplicate archive path " + file);
+    seen.add(key);
+  }
   if (!files.includes("dist/fdo-sdk.bundle.js")) {
     fail("tarball is missing dist/fdo-sdk.bundle.js");
   }
@@ -115,26 +125,14 @@ export function verifyPackFileList(files) {
     fail("tarball is missing dist/@types/index.d.ts");
   }
 
-  for (const file of ["dist/fdo-sdk.mjs", "dist/dom-metadata.json", "dist/dom-authoring-contract.json", "dist/dom-authoring-contract.schema.json", "dist/authoring-api.json", "dist/authoring-api.schema.json", "dist/ui.cjs", "dist/ui.mjs", "dist/@types/ui/index.d.ts", "dist/ui-components.json", "dist/ui-components.schema.json", "dist/ui-previews.json", "dist/ui-previews.schema.json", "dist/ui-gallery.html", "docs/UI_COMPONENT_API.generated.md"]) {
-    if (!files.includes(file)) fail(`tarball is missing ${file}`);
+  // The reviewed source manifest is the inventory. Never trust a tarball to
+  // declare its own allowlist. npm always includes these three root files.
+  const pkg = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url)));
+  const allowed = new Set(["package.json", "README.md", "LICENSE.md", ...pkg.files.map(canonicalPath)]);
+  for (const file of files) {
+    if (!allowed.has(file)) fail("tarball includes development-only or undeclared file: " + file);
   }
-
-  const dtsFiles = files.filter((file) => file.endsWith(".d.ts"));
-  if (dtsFiles.length === 0) {
-    fail("tarball does not include any declaration files (*.d.ts)");
-  }
-
-  if (!files.some((file) => file.startsWith("dist/@types/"))) {
-    fail("tarball does not include declaration files under dist/@types/");
-  }
-
-  if (!files.some((file) => file.startsWith("docs/"))) {
-    fail("tarball does not include documentation files under docs/");
-  }
-
-  const forbiddenPrefixes = ["src/", "tests/", ".github/", "coverage/"];
-  const forbiddenFiles = files.filter((file) => forbiddenPrefixes.some((prefix) => file.startsWith(prefix)));
-  if (forbiddenFiles.length > 0) {
-    fail(`tarball includes development-only files: ${forbiddenFiles.join(", ")}`);
+  for (const file of allowed) {
+    if (!files.includes(file)) fail("tarball is missing " + file);
   }
 }

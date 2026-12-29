@@ -43,6 +43,7 @@ Further documentation:
 - operator plugin guidance: [docs/OPERATOR_PLUGIN_PATTERNS.md](./docs/OPERATOR_PLUGIN_PATTERNS.md)
 - examples and fixtures guide: [docs/EXAMPLES_AND_FIXTURES.md](./docs/EXAMPLES_AND_FIXTURES.md)
 - API stability policy: [docs/API_STABILITY.md](./docs/API_STABILITY.md)
+- [SDK knowledge contract and FDO integration](./docs/SDK_KNOWLEDGE.md)
 
 ## Features
 
@@ -297,7 +298,7 @@ For a dedicated authoring guide, see [docs/OPERATOR_PLUGIN_PATTERNS.md](./docs/O
 
 ## Universal Secrets and SSH
 
-Plugin backend code can use `this.secrets` for host-managed universal secret storage and `this.ssh` for builtin SSH execution against authorized connection profiles. Declare the required secret operations and SSH capabilities through `declareCapabilities()`. The FDO host must configure the backend service transport; calls fail closed until host support is installed. Secrets are separate from JSON storage. Optional `ssh.watchStatus()` and `ssh.start()` adapters add fresh connection observations, live output and explicit cancellation when wired by FDO; see the [Remote Commands host handoff](docs/FDO_HOST_REMOTE_COMMANDS_HANDOFF.md). JSON `flush()` now rejects failed queued writes, so acknowledge persistent saves only after awaiting it.
+Plugin backend code can use `this.secrets` for host-managed universal secret storage and `this.ssh` for builtin SSH execution against authorized connection profiles. Declare the required secret operations and SSH capabilities through `declareCapabilities()`. The FDO host must configure the backend service transport; calls fail closed until host support is installed. Secrets are separate from JSON storage. Optional `ssh.watchStatus()` and `ssh.start()` adapters add fresh connection observations, live output and explicit cancellation when wired by FDO; see the [Remote Commands host handoff](docs/FDO_HOST_REMOTE_COMMANDS_HANDOFF.md). For [persistent save acknowledgement](docs/SDK_KNOWLEDGE.md#confirming-a-save), require a persistent store and a callable flush. Confirm only the current intent after its covering write succeeds.
 
 See [secrets and SSH usage and protocol](./docs/SECRETS_AND_SSH.md) and [FDO host implementation handoff](./docs/FDO_HOST_SECRETS_SSH_HANDOFF.md).
 
@@ -371,19 +372,22 @@ const request = {
 npm run build        # Build webpack bundle and emit TypeScript declarations
 npm run build:bundle # Build runtime bundle only
 npm run build:types  # Generate TypeScript declarations only
-npm run verify:pack  # Verify declaration artifacts and npm pack contents
+npm run verify:knowledge # Replay generated knowledge after the full build
+npm run verify:pack  # Verify declarations, knowledge, recipes and npm pack contents
 ```
 
 Build artifacts required for publish:
 
 - `dist/fdo-sdk.bundle.js`
 - `dist/dom-metadata.json`
+- `dist/authoring-api.json`, `dist/knowledge.json` and their schemas
 - `dist/@types/**` (including `dist/@types/index.d.ts`)
 
 ### Testing
 
 ```bash
 npm test             # Run Vitest tests
+npm run test:knowledge # Run offline contract tests after the full build
 npm run test:coverage # Run tests with coverage report
 npm run coverage:open # Open coverage report in browser
 ```
@@ -401,6 +405,7 @@ The package includes strict verification gates before publishing:
 - no declaration files are present under `dist/@types/`
 - `package.json.types` or `exports["."].types` do not resolve to existing files
 - `npm pack --dry-run --json` does not include declaration files
+- knowledge replay, schema validation or packed recipe checks fail
 
 #### Release Automation
 
@@ -417,12 +422,7 @@ Typical fully automated flow:
 2. Merge the generated release PR.
 3. Release Please creates the release and publishes automatically.
 
-Manual fallback flow:
-
-```bash
-npm version patch
-git push origin main --follow-tags
-```
+For an additive minor release, keep the `feat` Conventional Commit type on the merge to main. Check the generated release PR updates the package, lockfile, release manifest and changelog together. Leave versioning and tagging to release-please.
 
 ## Documentation
 

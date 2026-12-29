@@ -1,0 +1,153 @@
+name: SDK knowledge proposal
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        required: true
+        options: [mock, live]
+        default: mock
+      kind:
+        description: Curated selection or separately budgeted discovery (1024 output tokens)
+        type: choice
+        required: true
+        options: [curated, draft-v1]
+        default: curated
+      topic:
+        description: Choose one topic for draft-v1 only
+        type: choice
+        required: true
+        options: [none, frontend-lifecycle, persistence]
+        default: none
+      revision:
+        description: Reviewed main commit (40 lowercase hex digits)
+        required: true
+        type: string
+      digest:
+        description: Reviewed input SHA-256 (includes limits and price approval)
+        required: true
+        type: string
+      model:
+        description: Exact model ID (live only)
+        type: string
+      rate:
+        description: Input and output nanoUSD per token and ceiling microUSD, comma separated (live only)
+        type: string
+      expires:
+        description: Unix seconds, within 24 hours (live only)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-knowledge-proposal
+  cancel-in-progress: false
+
+env:
+  KIND: ${{ inputs.kind }}
+  TOPIC: ${{ inputs.topic }}
+  MODE: ${{ inputs.mode }}
+  REVIEWED_REVISION: ${{ inputs.revision }}
+  INPUT_DIGEST: ${{ inputs.digest }}
+  MODEL: ${{ inputs.model }}
+  RATE: ${{ inputs.rate }}
+  EXPIRES: ${{ inputs.expires }}
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'anikitenko/fdo-sdk' && github.ref == 'refs/heads/main' &&
+      github.sha == inputs.revision && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/heads/main
+      - &head
+        name: Reject moved main
+        id: main
+        run: |
+          head=$(git rev-parse HEAD)
+          test "$head" = "$GITHUB_SHA"
+          echo "sha=$head" >> "$GITHUB_OUTPUT"
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - &install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - &build
+        name: Build verified public SDK inputs offline
+        run: |
+          npm --offline run build
+          npm --offline run verify:authoring-api
+      - run: node scripts/manual/knowledge-proposal.mjs preflight
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-context
+          path: knowledge-candidates/input.json
+          if-no-files-found: error
+          retention-days: 1
+
+  propose:
+    needs: preflight
+    if: github.run_attempt == 1 && github.ref == 'refs/heads/main'
+    environment: ${{ inputs.mode == 'live' && 'knowledge-proposals' || 'knowledge-mock' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      proposal: ${{ steps.live.outputs.proposal || steps.mock.outputs.proposal }}
+    steps:
+      - *checkout
+      - *head
+      - *node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: public-context
+          path: knowledge-candidates
+      - id: mock
+        if: inputs.mode == 'mock'
+        run: node scripts/manual/knowledge-proposal.mjs mock
+      - id: live
+        if: inputs.mode == 'live'
+        env:
+          MAIN_HEAD: ${{ steps.main.outputs.sha }}
+          KNOWLEDGE_APPROVAL: ${{ vars.KNOWLEDGE_APPROVAL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: node scripts/manual/knowledge-proposal.mjs live
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: knowledge-candidates/proposal.json
+          if-no-files-found: error
+          retention-days: 1
+
+  validate:
+    needs: propose
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *head
+      - *node
+      - *install
+      - *build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: knowledge-candidates
+      - name: Rebuild evidence and independently validate the selected kind
+        env:
+          PROPOSAL_DIGEST: ${{ needs.propose.outputs.proposal }}
+        run: node scripts/manual/knowledge-proposal.mjs validate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.kind == 'draft-v1' && 'unverified-draft' || 'needs-review' }}
+          path: knowledge-candidates/${{ inputs.kind == 'draft-v1' && 'draft-review' || 'review' }}/
+          if-no-files-found: error
+          retention-days: 7

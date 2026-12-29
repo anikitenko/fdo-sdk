@@ -1,3 +1,6 @@
+import { verifyKnowledge } from "./lib/knowledge.mjs";
+import { extractArchive } from "./lib/package-archive.mjs";
+import { regularFile } from "./lib/package-path.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -14,6 +17,7 @@ import {
   formatBytes,
   normalizePosixPath,
   parseCliArgs,
+  sha256Buffer,
   sha256File,
 } from "./lib/authoring-api-lib.mjs";
 
@@ -73,11 +77,12 @@ function diffArrays(expected, actual) {
 }
 
 function resolveInsidePkgRoot(pkgRoot, relPath) {
-  if (typeof relPath !== "string" || relPath.length === 0) return null;
-  if (path.isAbsolute(relPath)) return null;
-  const resolved = path.resolve(pkgRoot, relPath);
-  if (resolved !== pkgRoot && !resolved.startsWith(pkgRoot + path.sep)) return null;
-  return resolved;
+  try {
+    return regularFile(pkgRoot, relPath);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 function sourceFileDeclaresTypeName(sourceFile, name) {
@@ -165,20 +170,21 @@ try {
     tarballPath = path.join(tmpRoot, packed.filename);
   }
 
-  const extractDir = path.join(tmpRoot, "extracted");
-  fs.mkdirSync(extractDir, { recursive: true });
-  execFileSync("tar", ["-xzf", tarballPath, "-C", extractDir]);
-  const pkgRoot = path.join(extractDir, "package");
-  if (!fs.existsSync(path.join(pkgRoot, "package.json"))) {
-    fail(1, "Exact build artifact", "Extracted tarball is missing package/package.json.");
+  const archive = fs.readFileSync(tarballPath);
+  const pkgRoot = path.join(tmpRoot, "package");
+  extractArchive(archive, pkgRoot);
+  // Bind the documentation checks on the checkout to these exact packed bytes.
+  const inventory = JSON.parse(fs.readFileSync(regularFile(root, "package.json"))).files;
+  for (const file of ["README.md", "LICENSE.md", ...inventory.filter(f => f.endsWith(".md"))]) {
+    assert.equal(sha256File(regularFile(pkgRoot, file)), sha256File(regularFile(root, file)), "Packed documentation drift: " + file);
   }
 
   const manifestPath = typeof args.manifest === "string"
     ? path.resolve(root, args.manifest)
-    : path.join(pkgRoot, "dist/authoring-api.json");
+    : regularFile(pkgRoot, "dist/authoring-api.json");
   const schemaPath = typeof args.schema === "string"
     ? path.resolve(root, args.schema)
-    : path.join(pkgRoot, "dist/authoring-api.schema.json");
+    : regularFile(pkgRoot, "dist/authoring-api.schema.json");
   const boundariesPath = typeof args.boundaries === "string"
     ? path.resolve(root, args.boundaries)
     : defaultBoundariesPath;
@@ -189,8 +195,8 @@ try {
   const rawManifest = fs.readFileSync(manifestPath, "utf8");
   const artifact = JSON.parse(rawManifest);
   const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
-  const tarballPkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
-  const actualTarballSha256 = sha256File(tarballPath);
+  const tarballPkg = JSON.parse(fs.readFileSync(regularFile(pkgRoot, "package.json"), "utf8"));
+  const actualTarballSha256 = sha256Buffer(archive);
   const actualTarballName = path.basename(tarballPath);
 
   pass(1, "Exact build artifact", `${actualTarballName} (extracted to isolated temp dir)`);
@@ -354,7 +360,7 @@ try {
       fail(4, "package.json#exports parity", `Missing export key "${ep.exportKey}" in tarball package.json#exports`);
     }
     const expectedDts = normalizePosixPath(pkgExport.types);
-    if (ep.dtsPath !== expectedDts) {
+    if (pkgExport.types !== "./" + expectedDts || ep.dtsPath !== expectedDts) {
       fail(4, "package.json#exports parity", `dtsPath mismatch for ${ep.specifier}: ${ep.dtsPath} !== ${expectedDts}`);
     }
     const dtsAbs = resolveInsidePkgRoot(pkgRoot, ep.dtsPath);
@@ -363,7 +369,7 @@ try {
     }
     for (const cond of ["import", "require", "default"]) {
       const expectedJs = normalizePosixPath(pkgExport[cond]);
-      if (ep.jsPaths[cond] !== expectedJs) {
+      if (pkgExport[cond] !== "./" + expectedJs || ep.jsPaths[cond] !== expectedJs) {
         fail(4, "package.json#exports parity", `jsPaths.${cond} mismatch for ${ep.specifier}: ${ep.jsPaths[cond]} !== ${expectedJs}`);
       }
       const jsAbs = resolveInsidePkgRoot(pkgRoot, ep.jsPaths[cond]);
@@ -387,7 +393,7 @@ try {
     return found;
   };
   for (const dtsFile of collectDtsFiles(path.join(pkgRoot, "dist/@types"))) {
-    dtsProject.addSourceFileAtPath(dtsFile);
+    dtsProject.addSourceFileAtPath(regularFile(pkgRoot, path.relative(pkgRoot, dtsFile).split(path.sep).join("/")));
   }
 
   const publicTypeExportsBySpecifier = new Map(); // specifier -> Set<name>
@@ -395,7 +401,10 @@ try {
   const publicTypeDeclPathsBySpecifier = new Map(); // specifier -> Map<name, Set<relPath>>
 
   for (const ep of artifact.entrypoints) {
-    const runtimeMod = pkgRequire(path.join(pkgRoot, ep.jsPaths.require));
+    const runtimeMod = pkgRequire(regularFile(pkgRoot, ep.jsPaths.require));
+    if (ep.exportKey === ".") {
+      assert.equal(artifact.package.sdkApiVersion, runtimeMod.FDO_SDK.API_VERSION, "Runtime SDK API version mismatch");
+    }
     const runtimeNames = Object.keys(runtimeMod).filter((k) => k !== "__esModule").sort(asciiCompare);
     const runtimeSet = new Set(runtimeNames);
     if (!arraysEqual([...ep.runtimeExportNames].sort(asciiCompare), runtimeNames)) {
@@ -690,6 +699,17 @@ try {
     }
     pass("prompt-drift", `Prompt drift check (${args["check-prompt"]})`, "No stale entrypoints or unknown named imports");
   }
+
+  verifyKnowledge(pkgRoot);
+  if (args.manifest) {
+    const embedded = JSON.parse(fs.readFileSync(regularFile(pkgRoot, "dist/authoring-api.json"), "utf8"));
+    assert.deepEqual({
+      ...artifact,
+      package: { ...artifact.package, tarballSha256: null, tarballFilename: null },
+    }, embedded, "Detached authoring contract differs from the knowledge-bound manifest");
+  }
+  assert.equal(sha256File(tarballPath), actualTarballSha256, "Archive changed during verification");
+  console.log("Packed knowledge and schema match deterministic replay.");
 
   console.log(`\nauthoring-api verification PASSED (${checks.length} checks) against ${actualTarballName}.`);
 } finally {

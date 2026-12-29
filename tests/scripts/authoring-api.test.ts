@@ -98,6 +98,7 @@ describe("authoring-api generator & verifier", () => {
   beforeAll(() => {
     if (
       !fs.existsSync(manifestPath) ||
+      !fs.existsSync(path.join(repoRoot, "dist/knowledge.json")) ||
       !fs.existsSync(path.join(repoRoot, "dist/fdo-sdk.bundle.js")) ||
       !fs.existsSync(path.join(repoRoot, "dist/@types/index.d.ts"))
     ) {
