@@ -3,7 +3,6 @@
 // records. No question, answer or recipe is inserted into a model response.
 // A test entry is a review anchor, not a claim that the test ran or that its
 // assertions prove arbitrary statements about this API.
-import assert from "node:assert/strict";
 import { implementations, witnessHashes } from "./knowledge-witnesses.mjs";
 
 const registry = "sym:.:PluginRegistry";
@@ -84,27 +83,30 @@ export function optionsFor(packet) {
   return available;
 }
 
-export function checkClaim(claim, packet, recipe, reject) {
+export function checkClaim(claim, packet, recipe, reject, fail) {
   const { subject, evidence } = claim;
   if (claim.when === illustration.when) {
     for (const k of fields) {
       if (k === "relation" && recipe) continue;
-      if (claim[k] !== illustration[k]) reject("example cannot assert an outcome", "unsupported-example", k);
+      if (claim[k] === illustration[k]) continue;
+      if (k !== "outcome") fail("invalid example " + k, k);
+      reject("example cannot assert an outcome", "unsupported-example", k);
     }
-    assert(evidence.length === 1 && packet.evidence.some(e => e.kind === "example" &&
-      e.id === evidence[0] && e.symbolIds.includes(subject)), "unrelated example");
+    if (evidence.length !== 1 || !packet.evidence.some(e => e.kind === "example" &&
+      e.id === evidence[0] && e.symbolIds.includes(subject))) fail("unrelated example", "evidence");
     return;
   }
   const expected = optionsFor(packet).find(q => q.when === claim.when && q.subject === subject);
-  assert(expected, "missing scoped implementation or executable witness");
+  if (!expected) fail("missing scoped implementation or executable witness", "when");
   for (const k of fields) {
     if ((k === "relation" && recipe) || claim[k] === expected[k]) continue;
     const reason = "contradictory " + k + " for " + expected.when;
     // Wrong scope or operation identity remains a hard boundary.
-    if (k !== "outcome" && k !== "relation") throw Error(reason);
+    if (k !== "outcome" && k !== "relation") fail(reason, k, "contradictory-" + k);
     reject(reason, "contradictory-field", k, expected[k]);
   }
-  assert.deepEqual([...evidence].sort(), expected.evidence, "wrong evidence for " + expected.when);
+  if (JSON.stringify([...evidence].sort()) !== JSON.stringify(expected.evidence))
+    fail("wrong evidence for " + expected.when, "evidence", "wrong-behavior-evidence");
   if (recipe && expected.relation === "avoid") reject("contradictory prohibited recipe step", "prohibited-step", "when");
 }
 

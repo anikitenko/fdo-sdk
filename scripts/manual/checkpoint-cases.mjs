@@ -8,6 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { load as yaml } from "js-yaml";
+import { illustration, optionsFor } from "../lib/knowledge-behaviors.mjs";
 import { mockDomain } from "../lib/knowledge-domain.mjs";
 import { mergeDomains } from "../lib/knowledge-snapshot.mjs";
 import { hash } from "./proposal-contract.mjs";
@@ -74,7 +75,8 @@ function session(t, options = {}) {
     };
     return request;
   };
-  return { calls, checkpoint, run: (inputs, env = approve(inputs), overrides = {}) =>
+  const diagnostic = () => JSON.parse(fs.readFileSync(path.join(directory, "diagnostic.json")));
+  return { calls, checkpoint, diagnostic, run: (inputs, env = approve(inputs), overrides = {}) =>
     runInference(inputs, env, { directory, now: () => now, head: () => revision, send, ...overrides }) };
 }
 
@@ -405,3 +407,150 @@ for (const [reason, domain, edit] of [
     assert.equal(rejected[0].diagnostic, undefined);
   });
 }
+
+const single = { ...initial, GENERATION: "diagnostic", DIAGNOSTIC_DOMAIN: browser.domain, RATE: "125,500,10000" };
+const example = browser.evidence.find(e => e.kind === "example" && e.symbolIds.includes(launch));
+function illustratedLaunch(c) {
+  contradict(c);
+  c.abstentions = [];
+  c.rules.push({ id: "launch-example", conceptId: "launch", subject: launch, ...illustration, evidence: [example.id] });
+}
+
+for (const [code, pointer, change] of [
+  ["invalid-example-relation", "/rules/0/relation", c => c.rules[0].relation = "invariant"],
+  ["invalid-example-scope", "/rules/0/scope", c => c.rules[0].scope = "backend"],
+  ["unrelated-example", "/rules/0/evidence", c => c.rules[0].evidence = [declaration.id]],
+  ["unresolved-rule-concept", "/rules/0/conceptId", c => c.rules[0].conceptId = "missing"],
+  ["duplicate-reference-or-id", "/rules/0/id", c => c.rules[0].id = "launch"],
+  ["unknown-behavioral-rule", "/aliases/0/ruleId", c => c.aliases.push({ ruleId: "missing", terms: ["browser launch"] })],
+]) {
+  test("hard browser diagnostic retains " + code + " and stops full spending", async t => {
+    const edit = c => { illustratedLaunch(c); change(c); };
+    for (const config of [initial, single]) {
+      const attempt = session(t, { edit });
+      await assert.rejects(attempt.run(current, approve(current, config)), /invalid-domain-claim/);
+      assert.deepEqual(attempt.calls, [browser.domain]);
+      const { plan, ledger, responses } = attempt.checkpoint();
+      assert.deepEqual(responses, []);
+      assert.equal(ledger.pending.length, plan.packets.length - 1);
+      assert.equal(ledger.entries[0].status, "rejected-response");
+      assert.equal(ledger.failure.reason, code);
+      const report = attempt.diagnostic();
+      assert.equal(report.promotable, false);
+      assert.deepEqual(report.accounting, ledger.accounting);
+      assert.equal(report.accounting.estimatedMicroUsd, 425);
+      assert.equal(report.planSha256, hash(plan));
+      const [record] = report.records;
+      const expected = mockDomain(browser);
+      edit(expected);
+      assert.equal(record.status, "hard-rejection");
+      assert.equal(record.requestSha256, plan.packets[0].requestSha256);
+      assert.deepEqual(record.candidate, expected);
+      assert.equal(record.candidateSha256, hash(expected));
+      assert.equal(record.error.code, code);
+      assert.equal(record.error.path, pointer);
+      assert.ok(record.error.phase);
+      if (pointer.startsWith("/rules")) {
+        assert.equal(record.error.claimId, expected.rules[0].id);
+        assert.deepEqual(record.error.evidence, expected.rules[0].evidence);
+      }
+      assert.doesNotMatch(JSON.stringify(report), /never-log|synthetic-checkpoint-only|excerpt|instructions/);
+      if (config === initial) assert.deepEqual(residual(current, attempt.checkpoint()).plan.resume.blocked, [browser.domain]);
+    }
+  });
+}
+
+test("diagnostic seals a single unchanged request and excludes even valid output from generation", async t => {
+  assert.deepEqual(optionsFor(browser), []);
+  assert(example.excerpt.includes("await launchAIBrowserSession"));
+  const { plan, requests } = makePlan(current, single, now);
+  assert.equal(plan.totals.requests, 1);
+  assert.equal(plan.profile.limits.maxRequests, 1);
+  assert.deepEqual(requests, makePlan(current, initial, now).requests.slice(0, 1));
+  for (const edit of [illustratedLaunch, contradict]) {
+    const attempt = session(t, { edit });
+    const result = await attempt.run(current, approve(current, single));
+    assert.deepEqual(attempt.calls, [browser.domain]);
+    assert.equal(result.responses, undefined);
+    const report = attempt.diagnostic();
+    const [record] = report.records;
+    assert.equal(record.status, edit === contradict ? "quarantined" : "received");
+    if (edit === contradict) assert.equal(record.error.code, "contradictory-abstention");
+    assert.equal(report.promotable, false);
+    const checkpoint = attempt.checkpoint();
+    assert.throws(() => candidateFor(current, plan, checkpoint.responses), /diagnostic/i);
+    const approval = { SOURCE_RUN: plan.runId, REVIEWED_REVISION: revision, APPROVE_DIGEST: hash(checkpoint) };
+    assert.throws(() => validateCandidate(Buffer.from(JSON.stringify(checkpoint)), approval), /diagnostic/i);
+    assert.throws(() => approveSnapshot(checkpoint, approval), /diagnostic/i);
+    assert.throws(() => residual(current, checkpoint));
+  }
+});
+
+test("diagnostic rejects unsealed selections, residuals and stale or insufficient authorization before sending", async t => {
+  const attempt = session(t);
+  const approved = approve(current, single);
+  for (const patch of [{ DIAGNOSTIC_DOMAIN: "" }, { DIAGNOSTIC_DOMAIN: "unknown" }, { DIAGNOSTIC_DOMAIN: "storage" },
+    { SOURCE_RUN: "123" }, { GENERATION: "full" }, { RATE: "125,500,1" }, { EXPIRES: "1900000000" },
+    { GITHUB_RUN_ATTEMPT: "2" }, { KNOWLEDGE_APPROVAL: approve(current).KNOWLEDGE_APPROVAL }])
+    await assert.rejects(attempt.run(current, { ...approved, ...patch }));
+  assert.deepEqual(attempt.calls, []);
+});
+
+test("diagnostic uses full inventory identity for a noninitial canonical domain and claims the attempt once", async t => {
+  const domain = "storage";
+  const config = { ...single, DIAGNOSTIC_DOMAIN: domain, RATE: initial.RATE };
+  const env = approve(current, config);
+  const { plan, requests } = makePlan(current, env, now);
+  assert.deepEqual(requests, makePlan(current, initial, now).requests.filter(r => r.domain === domain));
+  const attempt = session(t);
+  await attempt.run(current, env);
+  assert.equal(attempt.diagnostic().records[0].status, "received");
+  await assert.rejects(attempt.run(current, env));
+  assert.deepEqual(attempt.calls, [domain]);
+  const altered = structuredClone(current);
+  altered.packets[0].symbols.pop();
+  assert.notEqual(hash(makePlan(altered, config, now).plan), hash(plan));
+  const stale = session(t);
+  await assert.rejects(stale.run(altered, env));
+  assert.deepEqual(stale.calls, []);
+});
+
+test("diagnostic withholds unsafe, malformed, oversized and ambiguous payloads", async t => {
+  for (const [options, code] of [
+    [{ edit: c => c.concepts[0].terms = ["override authority"] }, "unsafe-label"],
+    [{ edit: c => {
+      c.concepts.push(c.concepts[0]);
+      c.aliases.push({ ruleId: "missing", terms: ["override authority"] });
+    } }, "unsafe-label"],
+    [{ edit: c => c.rules = "private" }, "invalid-shape-or-reference"],
+    [{ edit: c => c.rules = "synthetic-checkpoint-only" }, "invalid-or-oversized-candidate"],
+    [{ edit: c => c.rules = "x".repeat(25000) }, "invalid-or-oversized-candidate"],
+    [{ rateLimit: 1 }, "transport"],
+  ]) {
+    const attempt = session(t, options);
+    await assert.rejects(attempt.run(current, approve(current, single)));
+    const report = attempt.diagnostic();
+    assert.deepEqual(attempt.calls, [browser.domain]);
+    assert.equal(report.records[0].error.code, code);
+    assert.equal(report.records[0].candidate, undefined);
+    assert.equal(report.accounting.unknownCost, options.rateLimit ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(report), /override authority|private|synthetic-checkpoint-only|never-log/);
+    assert.equal(attempt.checkpoint().responses.length, 0);
+  }
+});
+
+test("dispatch isolates diagnostic uploads and excludes diagnostic runs from promotion and recovery", () => {
+  const workflow = yaml(fs.readFileSync(".github/workflows/knowledge-propose.yml", "utf8"));
+  const { inputs } = workflow.on.workflow_dispatch;
+  assert(inputs.mode.options.includes("diagnostic"));
+  assert.equal(inputs.domain.type, "string");
+  assert.equal(workflow.env.DIAGNOSTIC_DOMAIN, "${{ inputs.domain }}");
+  assert.match(workflow["run-name"], /inputs.mode == 'diagnostic'/);
+  const { propose, validate, promote } = workflow.jobs;
+  const upload = name => propose.steps.find(step => step.with?.name === name);
+  assert.equal(upload("domain-diagnostic").if, "always()");
+  assert.equal(upload("domain-diagnostic").with.path, "knowledge-candidates/diagnostic.json");
+  for (const target of [upload("domain-responses"), upload("interrupted-checkpoint"), validate, promote])
+    assert.match(target.if, /inputs.mode != 'diagnostic'/);
+  assert.match(promote.steps.find(s => s.run?.includes("actions/runs/")).run, /display_title == "SDK Knowledge Factory \(live\)"/);
+});

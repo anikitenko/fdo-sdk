@@ -34,6 +34,19 @@ export async function runInference(inputs, env, {
   assert(!plan.resume?.blocked.length && totals.requests > 0, "No safe continuation");
   const responses = [...(inputs.checkpoint?.responses ?? [])];
   const entries = [];
+  const diagnosticOnly = plan.mode === "diagnostic";
+  // Separate review data from checkpoint membership. Only an explicitly
+  // shape-checked, metered receipt may supply a candidate to this report.
+  const records = [];
+  function record(index, status, receipt, error) {
+    const { domain, digest: packetSha256, requestSha256 } = plan.packets[index];
+    const { usage, estimatedMicroUsd } = entries.at(-1);
+    const candidate = receipt?.candidate;
+    records.push({ domain, packetSha256, requestSha256, status, usage, estimatedMicroUsd,
+      ...(error && { error }),
+      ...(candidate && { candidateSha256: hash(candidate),
+        ...(error?.phase === "authority" ? { withheld: true } : { candidate }) }) });
+  }
   const write = (name, data) => {
     const bytes = JSON.stringify(data);
     assert(Buffer.byteLength(bytes) <= maxCheckpointBytes);
@@ -47,6 +60,13 @@ export async function runInference(inputs, env, {
     // accounting view. An attempted slot is always claimed before the POST.
     write("checkpoint", { version: "checkpoint-v1", plan, ledger, responses });
     write("ledger", ledger);
+    if (diagnosticOnly || records.length) {
+      const report = { version: "domain-diagnostic-v1", untrusted: true, promotable: false,
+        runId, revision, mode: plan.mode, planSha256: digest, status, accounting: ledger.accounting,
+        ...(failure && { failure }), records };
+      write("diagnostic", report);
+      return report;
+    }
   };
   fs.writeFileSync(path.join(directory, "attempt"), digest, { flag: "wx", mode: 0o600 });
   checkpoint();
@@ -73,6 +93,7 @@ export async function runInference(inputs, env, {
       usage: null, estimatedMicroUsd: null };
     entries.push(entry);
     checkpoint();
+    let receipt;
     try {
       const checked = data => checkDomainShape(body.text.format.schema, data);
       const scoped = requestProfile(plan, i);
@@ -84,15 +105,21 @@ export async function runInference(inputs, env, {
         : { candidate: checked(mockDomain(inputs.packets[i])), usage: null, estimatedMicroUsd: 0 };
       const { usage, estimatedMicroUsd, candidate } = result;
       Object.assign(entry, { usage, estimatedMicroUsd });
-      const row = { domain, digest: packetDigest, candidate, usage, estimatedMicroUsd };
-      const diagnostic = verifyPrefix(inputs, [...responses, row]).get(domain);
-      if (diagnostic) row.quarantine = diagnostic;
-      responses.push(row);
+      receipt = { domain, digest: packetDigest, candidate, usage, estimatedMicroUsd };
+      const diagnostic = verifyPrefix(inputs, [...responses, receipt], plan.packets).get(domain);
+      if (diagnostic) receipt.quarantine = diagnostic;
+      responses.push(receipt);
       Object.assign(entry, { candidateSha256: hash(candidate), status: diagnostic ? "quarantined" : "received" });
+      if (diagnostic || diagnosticOnly)
+        record(i, entry.status, receipt, diagnostic && { phase: "semantic", ...diagnostic });
     } catch (error) {
       const outcome = ["timeout", "rejected-response", "transport-error", "invalid-domain-claim"].includes(error.message)
         ? error.message : "stopped";
       Object.assign(entry, error.billing, { status: outcome === "invalid-domain-claim" ? "rejected-response" : outcome });
+      if (receipt) record(i, "hard-rejection", receipt, error.hard ??
+        { phase: "domain", code: "validation-error", path: "", evidence: [] });
+      else if (diagnosticOnly) record(i, entry.status, null,
+        { phase: outcome === "rejected-response" ? "response" : "transport", code: error.reason ?? outcome });
       checkpoint({ domain, reason: error.reason ?? outcome });
       throw Error(outcome);
     }
@@ -103,6 +130,6 @@ export async function runInference(inputs, env, {
     checkpoint();
   }
   assert(responses.length === plan.packets.length && entries.length === totals.requests && reserved === totals.boundMicroUsd);
-  checkpoint(null, "received");
-  return { plan, responses };
+  const diagnostic = checkpoint(null, "received");
+  return diagnosticOnly ? { diagnostic } : { plan, responses };
 }
