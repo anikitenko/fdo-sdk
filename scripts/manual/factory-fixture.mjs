@@ -42,6 +42,7 @@ export function fixture(t, options = {}) {
       assert(!text.includes(live.OPENAI_API_KEY));
       const body = JSON.parse(text);
       calls.push(body);
+      if (options.disconnect) return request.emit("error", Error("private"));
       if (options.timeout) {
         settings.signal.addEventListener("abort", () => request.emit("error", Error("private")));
         return;
@@ -58,7 +59,7 @@ export function fixture(t, options = {}) {
       const stream = Readable.from([Buffer.from(options.raw ?? JSON.stringify(data))]);
       respond(Object.assign(stream, {
         complete: true, statusCode: options.status ?? 200,
-        headers: { "content-type": "application/json", "private-header": "never-log" },
+        headers: { "content-type": "application/json", "x-request-id": "req-fixture", "private-header": "never-log" },
       }));
     };
     return request;

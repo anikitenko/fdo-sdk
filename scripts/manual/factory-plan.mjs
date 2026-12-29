@@ -1,5 +1,6 @@
 // This path is also loaded on a fresh runner without dependencies or SDK code.
 import assert from "node:assert/strict";
+import { debugBinding } from "./factory-debug.mjs";
 import { domainInstructions, domainSchema } from "../lib/knowledge-domain.mjs";
 import { receiptEntry, verifyReceipts } from "./factory-receipts.mjs";
 import { collectionContext, repairDecision } from "./factory-repair.mjs";
@@ -31,6 +32,11 @@ function pricing({ MODE, MODEL, RATE, EXPIRES }, now) {
 }
 
 export function makePlan(inputs, env, now = Date.now(), depth = 0) {
+  return buildPlan(inputs, env, now, depth, debugBinding(env));
+}
+
+function buildPlan(inputs, env, now, depth, debug) {
+  if (debug !== undefined) assert(debug === "private-local" || /^[a-f0-9]{64}$/.test(debug));
   assert(depth <= 4, "Checkpoint chain too deep");
   const { REVIEWED_REVISION: revision, GITHUB_RUN_ID: runId, GENERATION: mode } = env;
   assert.match(revision, /^[a-f0-9]{40}$/);
@@ -98,7 +104,7 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
     return { domain, digest, disposition, requestSha256, bytes, inputTokens, outputTokens, boundMicroUsd };
   });
   assert(totals.boundMicroUsd <= profile.maxMicroUsd, "Run exceeds approved ceiling");
-  const plan = { version: "factory-v4", revision, runId, mode, profile, endpoint,
+  const plan = { version: "factory-v4", revision, runId, mode, profile, endpoint, ...(debug && { debug }),
     sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume,
     inventorySha256: hash([inputs.packets, inputs.retained]), ...(repair && { repair }) };
   assert(Buffer.byteLength(JSON.stringify(plan)) <= maxCheckpointBytes - packets.length * (bounds.candidateBytes + 1024),
@@ -166,7 +172,7 @@ export function replayPlan(inputs, plan, responses, depth = 0) {
       responses: responses.slice(0, resume.reused) };
   }
   // Spending deadlines do not expire offline replay.
-  const rebuilt = makePlan({ ...inputs, checkpoint, repair }, env, live ? profile.expires * 1000 - 1 : 0, depth);
+  const rebuilt = buildPlan({ ...inputs, checkpoint, repair }, env, live ? profile.expires * 1000 - 1 : 0, depth, plan.debug);
   assert.deepEqual(rebuilt.plan, plan);
   return rebuilt;
 }

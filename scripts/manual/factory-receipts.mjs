@@ -35,44 +35,66 @@ export function contextFor(inputs, prior = []) {
   return { packets: [...packets.filter(p => first.has(p.domain)), ...packets.filter(p => !first.has(p.domain))], retained };
 }
 
-function checkRows(context, rows) {
+function checkRows(context, rows, probe) {
   const selected = [...context.retained, ...rows];
   const names = new Set(selected.map(r => r.domain));
   assert(names.size === selected.length);
-  const { rejected } = mergeDomains(context, selected);
+  const { rejected } = mergeDomains(context, selected, [], probe);
   return rejected.filter(r => names.has(r.domain));
 }
 
-export function collectReceipt(context, request, result, previous) {
+export function collectReceipt(context, request, result, previous, probe) {
   const { domain, digest, body } = request;
   const { text, usage, estimatedMicroUsd } = result;
   const receipt = { domain, digest, usage, estimatedMicroUsd };
-  const reject = error => ({ ...receipt, quarantine: diagnostic(error),
-    textSha256: result.withheld ? result.textSha256 : hash(text) });
-  if (result.withheld) return reject({ phase: "authority", code: "withheld-content", path: "" });
   let candidate;
+  const reject = (error, expected) => {
+    const quarantine = diagnostic(error);
+    if (probe) {
+      const actual = error.path ? error.path.slice(1).split("/").reduce((row, key) => row?.[key], candidate) : text;
+      const constraint = error.code === "unsupported-label" ? "match " + expected.replace(/^outside |^invalid /, "") : expected;
+      probe.fail(error.code, error.path, error.expected ?? constraint ?? error.code, error.actual ?? actual);
+      probe.stage("quarantine." + quarantine.phase);
+    }
+    return { ...receipt, quarantine, textSha256: result.withheld ? result.textSha256 : hash(text) };
+  };
+  if (result.withheld) return reject({ phase: "authority", code: "withheld-content", path: "" });
   const invalid = { phase: "schema", code: "invalid-candidate-json", path: "" };
   try { candidate = JSON.parse(text); }
   catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
+    probe?.fail("candidate.json", "", "JSON", text);
     return reject(invalid);
   }
-  if (typeof candidate?.domain === "string") assert(candidate.domain === domain, "Mismatched packet identity");
+  probe?.stage("candidate.json");
+  if (typeof candidate?.domain === "string") {
+    if (candidate.domain !== domain) probe?.fail("candidate.domain", "/domain", domain, candidate.domain);
+    assert(candidate.domain === domain, "Mismatched packet identity");
+  }
+  probe?.stage("candidate.identity");
   // Check before serializing so even a deeply nested malformed value is
   // rejected at the first unexpected schema node without recursive traversal.
   try { checkDomainShape(body.text.format.schema, candidate); }
   catch (error) {
     if (!(error instanceof DomainShapeError)) throw error;
-    return reject({ phase: "schema", code: "invalid-domain-shape", path: error.path });
+    return reject({ phase: "schema", code: "invalid-domain-shape", path: error.path }, error.expected);
   }
+  probe?.stage("candidate.schema");
   // Closed schema strings contain no escaped punctuation. Detect duplicate
   // keys and alternate encodings rather than accepting a last-key-wins parse.
-  if (JSON.stringify(candidate) !== text.replace(/"[^"]*"|\s+/g, s => s.startsWith('"') ? s : "")) return reject(invalid);
+  if (JSON.stringify(candidate) !== text.replace(/"[^"]*"|\s+/g, s => s.startsWith('"') ? s : "")) {
+    probe?.fail("candidate.canonical", "", JSON.stringify(candidate), text);
+    return reject(invalid);
+  }
+  probe?.stage("candidate.canonical");
   const row = { ...receipt, candidate };
-  const failures = checkRows(context, [...previous.filter(r => !r.quarantine), row]);
-  if (!failures.length) return row;
+  const failures = checkRows(context, [...previous.filter(r => !r.quarantine), row], probe);
+  if (!failures.length) {
+    probe?.stage("candidate.domain-and-merge");
+    return row;
+  }
   assert(failures.length === 1 && failures[0].domain === domain, "Previously verified content changed");
-  return reject(failures[0].diagnostic ?? failures[0].hard);
+  return reject(failures[0].diagnostic ?? failures[0].hard, failures[0].reason);
 }
 
 export function receiptEntry(row) {

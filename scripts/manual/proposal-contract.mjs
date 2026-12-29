@@ -48,10 +48,13 @@ export function choices(bundle, matchConcepts) {
   return choices;
 }
 
-export function cost(profile, { input_tokens, output_tokens }) {
+export function cost(profile, { input_tokens, output_tokens }, probe) {
   const { limits } = profile;
-  assert(Number.isSafeInteger(input_tokens) && input_tokens > 0 && input_tokens <= limits.inputTokens);
-  assert(Number.isSafeInteger(output_tokens) && output_tokens > 0 && output_tokens <= limits.outputTokens);
+  for (const [key, count, max] of [["input_tokens", input_tokens, limits.inputTokens], ["output_tokens", output_tokens, limits.outputTokens]]) {
+    const valid = Number.isSafeInteger(count) && count > 0 && count <= max;
+    if (!valid) probe?.fail("usage." + key, "/usage/" + key, { min: 1, max }, count);
+    assert(valid);
+  }
   return Math.ceil((input_tokens * profile.inputNanoUsd + output_tokens * profile.outputNanoUsd) / 1000);
 }
 
@@ -132,10 +135,15 @@ function checkCandidate(candidate, request) {
   return { conceptId, ruleId, term, evidenceId, recipeId };
 }
 
-export function meter(profile, usage) {
-  const estimatedMicroUsd = cost(profile, usage);
+export function meter(profile, usage, probe) {
+  if (usage == null) probe?.fail("usage.present", "/usage", "token counts", usage);
+  const estimatedMicroUsd = cost(profile, usage, probe);
   const { input_tokens, output_tokens, total_tokens } = usage;
+  if (total_tokens !== input_tokens + output_tokens)
+    probe?.fail("usage.total", "/usage/total_tokens", input_tokens + output_tokens, total_tokens);
   assert.equal(total_tokens, input_tokens + output_tokens);
+  if (estimatedMicroUsd > profile.boundMicroUsd)
+    probe?.fail("usage.ceiling", "/usage", profile.boundMicroUsd, estimatedMicroUsd);
   assert(estimatedMicroUsd <= profile.boundMicroUsd);
   return { usage: { input_tokens, output_tokens, total_tokens }, estimatedMicroUsd };
 }

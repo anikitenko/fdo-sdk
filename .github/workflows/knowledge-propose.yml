@@ -9,6 +9,10 @@ on:
         required: true
         options: [preflight, mock, live, promote]
         default: preflight
+      debug:
+        description: Capture encrypted per-domain traces for private offline replay
+        type: boolean
+        default: false
       mode:
         type: choice
         required: true
@@ -48,6 +52,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  KNOWLEDGE_DEBUG: ${{ inputs.debug && 'true' || 'false' }}
+  KNOWLEDGE_DEBUG_PUBLIC_KEY: ${{ inputs.debug && vars.KNOWLEDGE_DEBUG_PUBLIC_KEY || '' }}
   FACTORY_ACTION: ${{ inputs.action }}
   MODE: ${{ inputs.action == 'mock' && 'mock' || 'live' }}
   GENERATION: ${{ inputs.mode }}
@@ -180,6 +186,14 @@ jobs:
           KNOWLEDGE_APPROVAL: ${{ vars.KNOWLEDGE_APPROVAL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: node scripts/manual/factory.mjs live
+      - name: Upload encrypted debug traces only
+        if: always() && inputs.debug
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: knowledge-debug
+          path: knowledge-candidates/debug/*.jwe
+          if-no-files-found: error
+          retention-days: 1
       - name: Record review-only report identity
         if: always()
         run: |

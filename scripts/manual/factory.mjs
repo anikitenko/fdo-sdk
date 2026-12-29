@@ -63,7 +63,7 @@ async function main() {
         reused: plan.resume.reused, blocked: plan.resume.blocked, previousAccounting: plan.resume.ledger.accounting };
       const repair = plan.repair && { sourceRun: plan.repair.plan.runId, candidateSha256: plan.repair.candidateSha256,
         decisionsSha256: plan.repair.decisionsSha256, domains: plan.packets.map(p => p.domain) };
-      console.log(JSON.stringify({ revision, runId, mode, profile, totals, digest, resume, repair }));
+      console.log(JSON.stringify({ revision, runId, mode, profile, totals, digest, resume, repair, debugRecipient: plan.debug }));
       if (env.FACTORY_ACTION === "live") assert(!resume?.blocked.length && totals.requests > 0, "No safe continuation");
       return;
     }
@@ -109,7 +109,7 @@ try {
   await main();
 } catch (error) {
   // No assertion values, provider errors, prompt excerpts, shell output or headers.
-  const publicReasons = ["timeout", "rejected-response", "transport-error", "Main moved", "Expired",
+  const publicReasons = ["Missing or invalid debug public key", "timeout", "rejected-response", "transport-error", "Main moved", "Expired",
     "Expected one canonical diagnostic domain", "invalid-domain-claim", "No safe continuation", "Checkpoint chain too deep",
     "No affected domains. Skip generation or select full for removals.",
     "Domain request exceeds byte limit", "Domain exceeds cost limit", "Run exceeds approved ceiling"];
