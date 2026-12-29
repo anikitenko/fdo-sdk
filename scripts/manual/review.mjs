@@ -73,6 +73,7 @@ export function review(plan, responses) {
 // authorization to spend and approval to propose a snapshot are separate.
 export function approveSnapshot(artifact, env) {
   const { plan, report } = artifact;
+  assert(plan.mode !== "diagnostic", "Diagnostic runs cannot be approved");
   assert.equal(env.APPROVE_DIGEST, fingerprint(artifact), "approval digest mismatch");
   assert.equal(plan.runId, env.SOURCE_RUN);
   assert.equal(plan.revision, env.REVIEWED_REVISION);

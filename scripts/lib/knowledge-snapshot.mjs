@@ -15,7 +15,27 @@ const byId = (a, b) => asciiCompare(a.id, b.id);
 const idMap = values => new Map(values.map(v => [v.id, v]));
 const normalize = value => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 const unique = values => assert(new Set(values).size === values.length, "duplicate reference or id");
-const fail = reason => { throw Error(reason); };
+// Only emit structured, validator-owned metadata. Never serialize an
+// exception, assertion diff, source excerpt or arbitrary provider field.
+function fail(reason, path = "", phase = "graph", code = reason.replaceAll(" ", "-")) {
+  throw Object.assign(Error(reason), { hard: { code, path, phase } });
+}
+function distinct(seen, value, path, phase) {
+  if (seen.has(value)) fail("duplicate reference or id", path, phase);
+  seen.add(value);
+}
+function hardDiagnostic(candidate, error) {
+  const hard = error.hard ?? { code: "validation-error", path: "", phase: "domain" };
+  if (!hard.path) return { ...hard, evidence: [] };
+  const [, group, index, field, step] = hard.path.split("/");
+  const claim = candidate[group][index];
+  const row = field === "steps" && step !== undefined ? claim.steps[step] : claim;
+  const references = claim.ruleIds ?? (claim.ruleId ? [claim.ruleId] : []);
+  const evidence = row.evidence ?? claim.steps?.flatMap(s => s.evidence) ??
+    candidate.rules.filter(rule => references.includes(rule.id)).flatMap(rule => rule.evidence);
+  return { ...hard, claimId: claim.id ?? claim.ruleId ?? null, evidence: sorted(new Set(evidence)),
+    ...(row.subject && { subject: row.subject }) };
+}
 // Only explicitly classified semantic failures can continue. Never use the
 // text of an assertion or an unexpected exception as a recovery signal.
 class SemanticRejection extends Error {
@@ -25,9 +45,9 @@ class SemanticRejection extends Error {
   }
 }
 const blocked = new Set(forbiddenWords.split(" "));
-function validateText(text) {
+function validateText(text, path) {
   if (text.split(" ").some(w => blocked.has(w)) || /\b(system message|crash proof)\b/.test(text))
-    fail("unsupported guarantee, authority or instruction");
+    fail("unsupported guarantee, authority or instruction", path, "authority", "unsafe-label");
 }
 // Discovery terms are untrusted search keys. Actionable groups use only
 // short labels from one typed condition, so a label cannot append a second
@@ -62,10 +82,20 @@ function orderedSteps(steps, claim, path, reject) {
 
 function validateDomain(packet, candidate, names) {
   try { checkDomainShape(domainSchema(packet), candidate); }
-  catch { fail("malformed schema, symbol or citation outside domain"); }
+  catch { fail("malformed schema, symbol or citation outside domain", "", "schema", "invalid-domain-shape"); }
   const { concepts, rules, recipes, abstentions, aliases, observations, compositions } = candidate;
+  // Review retention must never expose an unsafe label just because an
+  // earlier graph or evidence check also fails.
+  for (const [group, rows] of Object.entries({ concepts, aliases })) {
+    for (const [i, row] of rows.entries())
+      row.terms.forEach((term, j) => validateText(term, `/${group}/${i}/terms/${j}`));
+  }
+  for (const [group, rows] of Object.entries({ recipes, observations, compositions }))
+    rows.forEach((row, i) => validateText(row.intent, `/${group}/${i}/intent`));
   if (!concepts.length && !abstentions.length) fail("silent empty response");
-  unique([...concepts, ...rules, ...recipes, ...observations, ...compositions].map(r => r.id));
+  const claimIds = new Set();
+  for (const [group, records] of Object.entries({ concepts, rules, recipes, observations, compositions }))
+    for (const [i, row] of records.entries()) distinct(claimIds, row.id, `/${group}/${i}/id`);
   // Keep the first semantic diagnostic while hard validation continues.
   let rejection;
   function reject(reason, code, claim, path, detail = {}) {
@@ -74,7 +104,9 @@ function validateDomain(packet, candidate, names) {
     rejection = new SemanticRejection(reason, { code, claimId: claim.id, path, evidence: sorted(new Set(evidence)), ...detail });
   }
   const declined = abstentions.flatMap(a => a.symbolIds);
-  unique(declined);
+  const seenDeclined = new Set();
+  for (const [i, row] of abstentions.entries())
+    row.symbolIds.forEach((id, j) => distinct(seenDeclined, id, `/abstentions/${i}/symbolIds/${j}`));
   for (const [i, c] of concepts.entries()) {
     const j = c.symbolIds.findIndex(id => declined.includes(id));
     if (j < 0) continue;
@@ -89,63 +121,74 @@ function validateDomain(packet, candidate, names) {
   const used = new Set();
   const prefix = id => packet.domain + ":" + id;
   const common = row => ({ id: prefix(row.id), domain: packet.domain });
-  function cite(ids, subjects) {
-    unique(ids);
+  function cite(ids, subjects, path) {
+    const seen = new Set();
     const refs = ids.map(id => evidence.get(id));
-    for (const e of refs) {
-      if (!subjects.some(s => e.symbolIds.includes(s))) fail("unrelated evidence");
+    for (const [i, e] of refs.entries()) {
+      const pointer = path + "/evidence/" + i;
+      distinct(seen, e.id, pointer, "evidence");
+      if (!subjects.some(s => e.symbolIds.includes(s))) fail("unrelated evidence", pointer, "evidence");
       used.add(e.id);
     }
     return refs;
   }
   function action(step, linked, claim, path, recipe = false) {
     const { subject, evidence, scope, receiver, action, when, outcome } = step;
-    if (!linked.includes(subject)) fail("unresolved subject or concept");
-    unique(evidence);
+    if (!linked.includes(subject)) fail("unresolved subject or concept", path + "/subject");
+    const seen = new Set();
+    evidence.forEach((id, i) => distinct(seen, id, path + "/evidence/" + i, "evidence"));
     checkClaim(step, packet, recipe, (reason, code, field, expected) =>
       reject(reason, code, claim, path + "/" + field, {
         subject, evidence: sorted(evidence), ...(expected && { expected, actual: step[field] }),
-      }));
+      }), (reason, field, code) => fail(reason, path + "/" + field, field === "evidence" ? "evidence" : "behavior", code));
     for (const id of evidence) used.add(id);
     return { subject, scope, receiver, action, when, outcome, evidence: sorted(evidence) };
   }
   const output = emptyData();
   const conceptById = idMap(concepts);
-  for (const c of concepts) {
+  for (const [index, c] of concepts.entries()) {
+    const path = "/concepts/" + index;
     const ids = [...c.symbolIds, ...c.relatedSymbolIds];
-    unique(ids);
-    if (ids.some(id => symbols.get(id).deprecated)) fail("deprecated subject");
-    const refs = cite(c.evidence, ids);
+    const seen = new Set();
+    for (const field of ["symbolIds", "relatedSymbolIds"]) for (const [i, id] of c[field].entries()) {
+      const pointer = path + "/" + field + "/" + i;
+      distinct(seen, id, pointer);
+      if (symbols.get(id).deprecated) fail("deprecated subject", pointer);
+    }
+    const refs = cite(c.evidence, ids, path);
     for (const id of c.symbolIds) {
-      if (!refs.some(e => e.kind === "declaration" && e.symbolIds.includes(id))) fail("missing exact declaration");
+      if (!refs.some(e => e.kind === "declaration" && e.symbolIds.includes(id)))
+        fail("missing exact declaration", path + "/symbolIds/" + c.symbolIds.indexOf(id), "evidence");
     }
     for (const id of c.relatedSymbolIds) {
       if (!refs.some(e => e.kind !== "declaration" && e.symbolIds.includes(id) &&
-        c.symbolIds.some(primary => e.symbolIds.includes(primary)))) fail("relationship lacks common evidence");
+        c.symbolIds.some(primary => e.symbolIds.includes(primary))))
+        fail("relationship lacks common evidence", path + "/relatedSymbolIds/" + c.relatedSymbolIds.indexOf(id), "evidence");
     }
-    for (const term of c.terms) {
-      validateText(term);
+    for (const [i, term] of c.terms.entries()) {
+      const pointer = path + "/terms/" + i;
       const aliases = names.get(normalize(term));
-      if (aliases && !aliases.some(id => c.symbolIds.includes(id))) fail("wrong symbol alias");
+      if (aliases && !aliases.some(id => c.symbolIds.includes(id))) fail("wrong symbol alias", pointer);
     }
     const linked = records => sorted(records.filter(r => r.conceptId === c.id).map(r => prefix(r.id)));
     output.concepts.push({ ...common(c), terms: c.terms, symbolIds: sorted(c.symbolIds),
       relatedSymbolIds: sorted(c.relatedSymbolIds), ruleIds: linked(rules), recipeIds: linked(recipes),
       evidence: sorted(c.evidence) });
   }
-  for (const r of rules) {
+  for (const [i, r] of rules.entries()) {
     const c = conceptById.get(r.conceptId);
-    if (!c) fail("unresolved rule concept");
-    output.grammar.push({ ...common(r), relation: r.relation, ...action(r, c.symbolIds, r, "/rules/" + rules.indexOf(r)) });
+    if (!c) fail("unresolved rule concept", "/rules/" + i + "/conceptId");
+    output.grammar.push({ ...common(r), relation: r.relation, ...action(r, c.symbolIds, r, "/rules/" + i) });
   }
-  for (const recipe of recipes) {
+  for (const [index, recipe] of recipes.entries()) {
     const c = conceptById.get(recipe.conceptId);
-    if (!c || !recipe.steps.some(s => c.symbolIds.includes(s.subject))) fail("unresolved recipe concept");
-    validateText(recipe.intent);
-    unique(recipe.steps.map(s => s.subject + ":" + s.when));
+    const path = "/recipes/" + index;
+    if (!c || !recipe.steps.some(s => c.symbolIds.includes(s.subject))) fail("unresolved recipe concept", path + "/conceptId");
+    const seen = new Set();
+    recipe.steps.forEach((s, i) => distinct(seen, s.subject + ":" + s.when, path + "/steps/" + i));
     const steps = recipe.steps.map((s, i) => action(s, [...c.symbolIds, ...c.relatedSymbolIds],
-      recipe, `/recipes/${recipes.indexOf(recipe)}/steps/${i}`, true));
-    orderedSteps(steps, recipe, "/recipes/" + recipes.indexOf(recipe) + "/steps", reject);
+      recipe, `${path}/steps/${i}`, true));
+    orderedSteps(steps, recipe, path + "/steps", reject);
     output.recipes.push({ ...common(recipe), intent: recipe.intent, steps });
   }
   for (const [index, c] of output.concepts.entries()) {
@@ -169,45 +212,54 @@ function validateDomain(packet, candidate, names) {
         return citation;
       }) });
   };
-  const ruleFor = id => {
+  const ruleFor = (id, path) => {
     const rule = rules.find(r => r.id === id && r.when !== "example");
-    assert(rule, "unknown behavioral rule");
+    if (!rule) fail("unknown behavioral rule", path);
     return rule;
   };
-  unique(aliases.map(a => a.ruleId));
-  unique(aliases.flatMap(a => a.terms.map(normalize)));
-  for (const { ruleId, terms } of aliases) {
-    const { subject, scope, when, outcome, evidence } = ruleFor(ruleId);
-    for (const term of terms) {
-      validateText(term);
+  const aliasRules = new Set(), aliasTerms = new Set();
+  for (const [i, { ruleId, terms }] of aliases.entries()) {
+    const path = "/aliases/" + i;
+    distinct(aliasRules, ruleId, path + "/ruleId");
+    const { subject, scope, when, outcome, evidence } = ruleFor(ruleId, path + "/ruleId");
+    for (const [j, term] of terms.entries()) {
+      const pointer = path + "/terms/" + j;
+      distinct(aliasTerms, normalize(term), pointer);
       const ids = names.get(normalize(term));
-      assert(!ids || ids.includes(subject), "wrong symbol alias");
+      if (ids && !ids.includes(subject)) fail("wrong symbol alias", pointer);
     }
     pending("terminology", { ruleId, terms, subject, scope, when, outcome, evidence });
   }
-  unique(observations.map(o => JSON.stringify([o.subject, o.operations])));
-  for (const row of observations) {
+  const observed = new Set();
+  for (const [i, row] of observations.entries()) {
+    const path = "/observations/" + i;
+    distinct(observed, JSON.stringify([row.subject, row.operations]), path + "/operations");
     const { subject, scope, operations, outcome } = row;
-    validateText(row.intent);
     const target = symbols.get(subject);
-    assert(!target.deprecated && target.environment === scope && !declined.includes(subject), "invalid observation scope");
-    const refs = cite(row.evidence, [subject]);
+    if (target.deprecated || target.environment !== scope || declined.includes(subject))
+      fail("invalid observation scope", path + "/scope", "behavior");
+    const refs = cite(row.evidence, [subject], path);
     for (const kind of ["declaration", "source", "test"])
-      assert(refs.some(r => r.kind === kind), "missing observation evidence");
+      if (!refs.some(r => r.kind === kind)) fail("missing observation evidence", path + "/evidence", "evidence");
     const test = refs.find(r => r.kind === "test");
     if (!packet.sequences?.some(s => s.test === test.id && s.subject === subject &&
       s.outcome === outcome && (outcome === "exercised-together"
         ? s.operations.some((_, i) => operations.every((op, k) => s.operations[i + k] === op))
         : JSON.stringify(s.operations) === JSON.stringify(operations))))
-      reject("unsupported or contradictory observation", "unsupported-observation", row, "/observations/" + observations.indexOf(row), { subject });
+      reject("unsupported or contradictory observation", "unsupported-observation", row, path, { subject });
     pending("observation", row);
   }
-  for (const { id, intent, ruleIds } of compositions) {
-    validateText(intent);
-    unique(ruleIds);
-    const steps = ruleIds.map(ruleFor);
-    assert(steps.every(r => r.relation !== "avoid" && r.scope === steps[0].scope), "invalid composition scope");
-    orderedSteps(steps, { id, steps }, "/compositions/" + compositions.findIndex(c => c.id === id) + "/ruleIds", reject);
+  for (const [i, { id, intent, ruleIds }] of compositions.entries()) {
+    const path = "/compositions/" + i;
+    const seen = new Set();
+    const steps = ruleIds.map((ruleId, j) => {
+      const pointer = path + "/ruleIds/" + j;
+      distinct(seen, ruleId, pointer);
+      return ruleFor(ruleId, pointer);
+    });
+    const invalid = steps.findIndex(r => r.relation === "avoid" || r.scope !== steps[0].scope);
+    if (invalid >= 0) fail("invalid composition scope", path + "/ruleIds/" + invalid, "behavior");
+    orderedSteps(steps, { id, steps }, path + "/ruleIds", reject);
     pending("composition", { id, intent, ruleIds, scope: steps[0].scope, outcome: steps.at(-1).outcome,
       subjects: steps.map(s => s.subject), evidence: sorted(new Set(steps.flatMap(s => s.evidence))) });
   }
@@ -247,21 +299,26 @@ export function mergeDomains(facts, domains) {
       if (row.digest !== packet.digest) fail("stale evidence packet");
       coverage.analyzed++;
       const part = validateDomain(packet, row.candidate, names);
-      const phrases = part.concepts.flatMap(c => c.terms.map(normalize));
-      unique(phrases);
-      if (phrases.some(t => terms.has(t))) fail("duplicate or ambiguous intent");
-      const recipeNames = part.recipes.map(r => normalize(r.intent));
-      unique(recipeNames);
-      if (recipeNames.some(t => intents.has(t))) fail("duplicate recipe intent");
+      const phrases = new Set(), recipeNames = new Set();
+      for (const [i, c] of part.concepts.entries()) for (const [j, term] of c.terms.entries()) {
+        const pointer = `/concepts/${i}/terms/${j}`;
+        distinct(phrases, normalize(term), pointer, "merge");
+        if (terms.has(normalize(term))) fail("duplicate or ambiguous intent", pointer, "merge");
+      }
+      for (const [i, recipe] of part.recipes.entries()) {
+        const pointer = `/recipes/${i}/intent`;
+        distinct(recipeNames, normalize(recipe.intent), pointer, "merge");
+        if (intents.has(normalize(recipe.intent))) fail("duplicate recipe intent", pointer, "merge");
+      }
       const decisions = new Map();
-      for (const rule of part.grammar) {
+      for (const [i, rule] of part.grammar.entries()) {
         const key = decisionKey(rule);
         const prior = decisions.get(key) ?? actions.get(key);
-        if (prior) fail(prior === rule.relation ? "duplicate rule" : "contradictory rule");
+        if (prior) fail(prior === rule.relation ? "duplicate rule" : "contradictory rule", "/rules/" + i, "merge");
         decisions.set(key, rule.relation);
       }
       for (const src of part.sources) {
-        if (sources.has(src.id) && fingerprint(sources.get(src.id)) !== fingerprint(src)) fail("conflicting evidence identity");
+        if (sources.has(src.id) && fingerprint(sources.get(src.id)) !== fingerprint(src)) fail("conflicting evidence identity", "", "merge");
       }
       // Only quarantine after collision checks, before mutating shared state.
       if (part.rejection) throw part.rejection;
@@ -284,7 +341,8 @@ export function mergeDomains(facts, domains) {
       if (error instanceof SemanticRejection) {
         result.status = "quarantined";
         rejected.push({ domain, reason: error.message, diagnostic: error.diagnostic });
-      } else rejected.push({ domain, reason: error.message });
+      } else rejected.push({ domain, reason: error.message,
+        ...(rows.length === 1 && { hard: hardDiagnostic(rows[0].candidate, error) }) });
     }
     const uncovered = packet.symbols.map(s => s.id).filter(id => !supported.includes(id));
     if (uncovered.length) coverage.gaps.push({ domain, symbolIds: uncovered });

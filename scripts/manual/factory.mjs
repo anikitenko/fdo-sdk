@@ -35,7 +35,9 @@ async function main() {
     assert(git("rev-parse", "HEAD") === env.REVIEWED_REVISION);
     if (env.GITHUB_ACTIONS) assert(env.GITHUB_SHA === env.REVIEWED_REVISION && env.GITHUB_RUN_ATTEMPT === "1");
     const { generationInputs } = await import("./review.mjs");
-    const inputs = generationInputs(env.GENERATION);
+    const diagnostic = env.GENERATION === "diagnostic";
+    assert(!diagnostic || command === "preflight");
+    const inputs = generationInputs(diagnostic ? "full" : env.GENERATION);
     if (command === "preflight") {
       if (env.SOURCE_RUN || env.APPROVE_DIGEST) {
         assert(env.SOURCE_RUN && env.APPROVE_DIGEST);
@@ -80,6 +82,12 @@ async function main() {
     assert(command === env.MODE);
     const { runInference } = await import("./factory-inference.mjs");
     const result = await runInference(read("inputs.json"), env);
+    if (env.GENERATION === "diagnostic") {
+      const { diagnostic } = result;
+      console.log(JSON.stringify({ diagnosticSha256: hash(diagnostic), status: diagnostic.records[0].status }));
+      if (diagnostic.records[0].status !== "received") process.exitCode = 1;
+      return;
+    }
     save("responses.json", result);
     const resultSha256 = hash(result);
     output("result", resultSha256);
@@ -94,7 +102,7 @@ try {
 } catch (error) {
   // No assertion values, provider errors, prompt excerpts, shell output or headers.
   const publicReasons = ["timeout", "rejected-response", "transport-error", "Main moved", "Expired",
-    "invalid-domain-claim", "No safe continuation", "Checkpoint chain too deep",
+    "Expected one canonical diagnostic domain", "invalid-domain-claim", "No safe continuation", "Checkpoint chain too deep",
     "No affected domains. Skip generation or select full for removals.",
     "Domain request exceeds byte limit", "Domain exceeds cost limit", "Run exceeds approved ceiling"];
   console.error(JSON.stringify({ outcome: publicReasons.includes(error.message) ? error.message : "rejected" }));

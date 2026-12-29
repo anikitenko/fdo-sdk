@@ -34,13 +34,22 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
   const { REVIEWED_REVISION: revision, GITHUB_RUN_ID: runId, GENERATION: mode } = env;
   assert.match(revision, /^[a-f0-9]{40}$/);
   assert.match(runId, /^[1-9]\d{0,19}$/);
-  assert(mode === "full" || mode === "incremental");
-  const { sourceSha256, contractSha256, previousSha256, packets } = inputs;
+  const diagnostic = mode === "diagnostic";
+  assert(diagnostic || mode === "full" || mode === "incremental");
+  const { sourceSha256, contractSha256, previousSha256 } = inputs;
+  const profile = pricing(env, now);
+  let packets = inputs.packets;
+  if (diagnostic) {
+    assert(profile.mode === "live" && !inputs.checkpoint && !env.SOURCE_RUN && !env.APPROVE_DIGEST && !env.DECISIONS_SHA);
+    assert(!env.FACTORY_ACTION || ["preflight", "live"].includes(env.FACTORY_ACTION));
+    packets = packets.filter(p => p.domain === env.DIAGNOSTIC_DOMAIN);
+    assert(packets.length === 1, "Expected one canonical diagnostic domain");
+    profile.limits = { ...bounds, maxRequests: 1, runMs: 60000 };
+  } else assert(!env.DIAGNOSTIC_DOMAIN);
   for (const id of [sourceSha256, contractSha256, previousSha256]) assert.match(id, /^[a-f0-9]{64}$/);
   assert(packets.length > 0, "No affected domains. Skip generation or select full for removals.");
-  assert(packets.length <= bounds.maxRequests);
+  assert(packets.length <= profile.limits.maxRequests);
   assert.equal(new Set(packets.map(p => p.domain)).size, packets.length);
-  const profile = pricing(env, now);
   const resume = inputs.checkpoint ? auditCheckpoint(inputs, env, profile, depth) : null;
   if (!resume) assert(!env.SOURCE_RUN && !env.APPROVE_DIGEST, "Missing approved checkpoint");
   const offset = resume ? resume.reused + resume.blocked.length : 0;
@@ -70,7 +79,8 @@ export function makePlan(inputs, env, now = Date.now(), depth = 0) {
   });
   assert(totals.boundMicroUsd <= profile.maxMicroUsd, "Run exceeds approved ceiling");
   const plan = { version: "factory-v3", revision, runId, mode, profile, endpoint,
-    sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume };
+    sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume,
+    ...(diagnostic && { inventorySha256: hash(inputs.packets) }) };
   return { plan, requests };
 }
 
@@ -86,9 +96,9 @@ export const maxCheckpointBytes = 5 * 1024 * 1024;
 
 // Recompute semantic disposition from the SDK. Never accept a provider or
 // checkpoint assertion that a domain passed or belongs in quarantine.
-export function verifyPrefix(inputs, responses) {
+export function verifyPrefix(inputs, responses, slots = inputs.packets) {
   for (const [i, row] of responses.entries()) {
-    const packet = inputs.packets[i];
+    const packet = slots[i];
     assert(packet && row.domain === packet.domain && row.digest === packet.digest, "Invalid response slot");
   }
   const { rejected } = mergeDomains(inputs, responses);
@@ -97,8 +107,8 @@ export function verifyPrefix(inputs, responses) {
   for (const failure of rejected) {
     if (!domains.has(failure.domain)) continue;
     if (!failure.diagnostic) {
-      const reason = failure.reason.includes("duplicate") ? "duplicate" : "invalid-domain-claim";
-      throw Object.assign(Error("invalid-domain-claim"), { reason });
+      const hard = failure.hard ?? { phase: "domain", code: "invalid-domain-claim", path: "", evidence: [] };
+      throw Object.assign(Error("invalid-domain-claim"), { reason: hard.code, hard });
     }
     quarantine.set(failure.domain, failure.diagnostic);
   }

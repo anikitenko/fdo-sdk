@@ -1,5 +1,5 @@
 name: SDK Knowledge Factory
-run-name: SDK Knowledge Factory (${{ inputs.action }})
+run-name: SDK Knowledge Factory (${{ inputs.mode == 'diagnostic' && 'diagnostic' || inputs.action }})
 on:
   workflow_dispatch:
     inputs:
@@ -12,8 +12,11 @@ on:
       mode:
         type: choice
         required: true
-        options: [full, incremental]
+        options: [full, incremental, diagnostic]
         default: full
+      domain:
+        description: Exact single packet ID for diagnostic preflight or live only
+        type: string
       revision:
         description: Exact reviewed main commit
         type: string
@@ -48,6 +51,7 @@ env:
   FACTORY_ACTION: ${{ inputs.action }}
   MODE: ${{ inputs.action == 'mock' && 'mock' || 'live' }}
   GENERATION: ${{ inputs.mode }}
+  DIAGNOSTIC_DOMAIN: ${{ inputs.domain }}
   REVIEWED_REVISION: ${{ inputs.revision }}
   MODEL: ${{ inputs.model }}
   RATE: ${{ inputs.rate }}
@@ -167,13 +171,26 @@ jobs:
           KNOWLEDGE_APPROVAL: ${{ vars.KNOWLEDGE_APPROVAL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: node scripts/manual/factory.mjs live
+      - name: Record review-only report identity
+        if: always()
+        run: |
+          if test -f knowledge-candidates/diagnostic.json; then
+            sha256sum knowledge-candidates/diagnostic.json
+          fi
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: domain-diagnostic
+          path: knowledge-candidates/diagnostic.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Record the exact checkpoint digest on interruption
-        if: failure() || cancelled()
+        if: inputs.mode != 'diagnostic' && (failure() || cancelled())
         run: |
           if test -f knowledge-candidates/checkpoint.json; then
             sha256sum knowledge-candidates/checkpoint.json
           fi
-      - if: failure() || cancelled()
+      - if: inputs.mode != 'diagnostic' && (failure() || cancelled())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: interrupted-checkpoint
@@ -187,7 +204,8 @@ jobs:
           path: knowledge-candidates/ledger.json
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: inputs.mode != 'diagnostic'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: domain-responses
           path: knowledge-candidates/responses.json
@@ -195,6 +213,7 @@ jobs:
           retention-days: 1
 
   validate:
+    if: inputs.mode != 'diagnostic'
     needs: [preflight, propose]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -224,7 +243,8 @@ jobs:
   promote:
     if: >-
       github.repository == 'anikitenko/fdo-sdk' && github.ref == 'refs/heads/main' &&
-      github.sha == inputs.revision && github.run_attempt == 1 && inputs.action == 'promote'
+      github.sha == inputs.revision && github.run_attempt == 1 && inputs.action == 'promote' &&
+      inputs.mode != 'diagnostic' && inputs.domain == ''
     permissions:
       contents: read
       actions: read
@@ -244,6 +264,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
             jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
               .path == ".github/workflows/knowledge-propose.yml" and
+              .display_title == "SDK Knowledge Factory (live)" and
               .head_repository.full_name == $repo and .head_branch == "main" and
               .head_sha == $sha and .event == "workflow_dispatch" and .run_attempt == 1 and
               .status == "completed" and .conclusion == "success"' >/dev/null

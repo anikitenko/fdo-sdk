@@ -11,6 +11,7 @@ import { generationInputs, review } from "./review.mjs";
 export const candidateBytes = 16 * 1024 * 1024;
 
 export function candidateFor(inputs, plan, responses) {
+  assert(plan.mode !== "diagnostic", "Diagnostic runs cannot produce candidates");
   const { profile } = plan;
   const live = profile.mode === "live";
   const rebuilt = replayPlan(inputs, plan, responses);
@@ -55,6 +56,7 @@ export function validateCandidate(bytes, env) {
   assert(createHash("sha256").update(bytes).digest("hex") === env.APPROVE_DIGEST);
   const { plan, responses } = JSON.parse(bytes);
   assert(plan.revision === env.REVIEWED_REVISION && plan.runId === env.SOURCE_RUN);
+  assert(plan.mode !== "diagnostic", "Diagnostic runs cannot be promoted");
   assert(plan.profile.mode === "live");
   const candidate = candidateFor(generationInputs(plan.mode), plan, responses);
   assert(candidate.report.status === "unapproved");
