@@ -24,10 +24,6 @@ class SemanticRejection extends Error {
     this.diagnostic = diagnostic;
   }
 }
-function reject(reason, code, claim, path, detail = {}) {
-  const evidence = claim.evidence ?? claim.steps?.flatMap(s => s.evidence) ?? [];
-  throw new SemanticRejection(reason, { code, claimId: claim.id, path, evidence: sorted(new Set(evidence)), ...detail });
-}
 const blocked = new Set(forbiddenWords.split(" "));
 function validateText(text) {
   if (text.split(" ").some(w => blocked.has(w)) || /\b(system message|crash proof)\b/.test(text))
@@ -36,7 +32,7 @@ function validateText(text) {
 // Discovery terms are untrusted search keys. Actionable groups use only
 // short labels from one typed condition, so a label cannot append a second
 // free-form recommendation. Vocabulary never establishes the outcome.
-function checkLabel(label, rows, claim, path) {
+function checkLabel(label, rows, claim, path, reject) {
   const questions = rows.filter(row => row.when !== "example");
   if (!questions.length) return;
   const words = label.split(" ");
@@ -48,7 +44,7 @@ function checkLabel(label, rows, claim, path) {
   if (!supported) reject("unsupported behavioral search label", "unsupported-label", claim, path);
 }
 
-function orderedSteps(steps, claim, path) {
+function orderedSteps(steps, claim, path, reject) {
   // Evaluate the whole precedence relation, even if an intermediate
   // step was omitted or the reversed pair is in an additional recipe.
   for (const order of [
@@ -70,6 +66,13 @@ function validateDomain(packet, candidate, names) {
   const { concepts, rules, recipes, abstentions, aliases, observations, compositions } = candidate;
   if (!concepts.length && !abstentions.length) fail("silent empty response");
   unique([...concepts, ...rules, ...recipes, ...observations, ...compositions].map(r => r.id));
+  // Keep the first semantic diagnostic while hard validation continues.
+  let rejection;
+  function reject(reason, code, claim, path, detail = {}) {
+    if (rejection) return;
+    const evidence = claim.evidence ?? claim.steps?.flatMap(s => s.evidence) ?? [];
+    rejection = new SemanticRejection(reason, { code, claimId: claim.id, path, evidence: sorted(new Set(evidence)), ...detail });
+  }
   const declined = abstentions.flatMap(a => a.symbolIds);
   unique(declined);
   for (const [i, c] of concepts.entries()) {
@@ -142,15 +145,15 @@ function validateDomain(packet, candidate, names) {
     unique(recipe.steps.map(s => s.subject + ":" + s.when));
     const steps = recipe.steps.map((s, i) => action(s, [...c.symbolIds, ...c.relatedSymbolIds],
       recipe, `/recipes/${recipes.indexOf(recipe)}/steps/${i}`, true));
-    orderedSteps(steps, recipe, "/recipes/" + recipes.indexOf(recipe) + "/steps");
+    orderedSteps(steps, recipe, "/recipes/" + recipes.indexOf(recipe) + "/steps", reject);
     output.recipes.push({ ...common(recipe), intent: recipe.intent, steps });
   }
   for (const [index, c] of output.concepts.entries()) {
     const linked = [...output.grammar.filter(r => c.ruleIds.includes(r.id)),
       ...output.recipes.filter(r => c.recipeIds.includes(r.id)).flatMap(r => r.steps)];
-    for (const [i, term] of c.terms.entries()) checkLabel(term, linked, concepts[index], `/concepts/${index}/terms/${i}`);
+    for (const [i, term] of c.terms.entries()) checkLabel(term, linked, concepts[index], `/concepts/${index}/terms/${i}`, reject);
   }
-  for (const [i, r] of output.recipes.entries()) checkLabel(r.intent, r.steps, recipes[i], "/recipes/" + i + "/intent");
+  for (const [i, r] of output.recipes.entries()) checkLabel(r.intent, r.steps, recipes[i], "/recipes/" + i + "/intent", reject);
   for (const id of used) {
     const { kind, path, selector, sha256, symbolIds, role } = evidence.get(id);
     output.sources.push({ id, kind, path, selector, sha256, symbolIds: sorted(symbolIds), ...(role ? { role } : {}) });
@@ -204,11 +207,11 @@ function validateDomain(packet, candidate, names) {
     unique(ruleIds);
     const steps = ruleIds.map(ruleFor);
     assert(steps.every(r => r.relation !== "avoid" && r.scope === steps[0].scope), "invalid composition scope");
-    orderedSteps(steps, { id, steps }, "/compositions/" + compositions.findIndex(c => c.id === id) + "/ruleIds");
+    orderedSteps(steps, { id, steps }, "/compositions/" + compositions.findIndex(c => c.id === id) + "/ruleIds", reject);
     pending("composition", { id, intent, ruleIds, scope: steps[0].scope, outcome: steps.at(-1).outcome,
       subjects: steps.map(s => s.subject), evidence: sorted(new Set(steps.flatMap(s => s.evidence))) });
   }
-  return { ...output, discoveries };
+  return { ...output, discoveries, rejection };
 }
 
 // Collision rejection is atomic per domain. Never silently resolve competing
@@ -260,6 +263,8 @@ export function mergeDomains(facts, domains) {
       for (const src of part.sources) {
         if (sources.has(src.id) && fingerprint(sources.get(src.id)) !== fingerprint(src)) fail("conflicting evidence identity");
       }
+      // Only quarantine after collision checks, before mutating shared state.
+      if (part.rejection) throw part.rejection;
       for (const [k, v] of decisions) actions.set(k, v);
       for (const src of part.sources) sources.set(src.id, src);
       for (const t of phrases) terms.add(t);

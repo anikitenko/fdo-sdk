@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import { test } from "node:test";
 import { load as yaml } from "js-yaml";
 import { mockDomain } from "../lib/knowledge-domain.mjs";
+import { mergeDomains } from "../lib/knowledge-snapshot.mjs";
 import { hash } from "./proposal-contract.mjs";
 import { generationInputs, approveSnapshot } from "./review.mjs";
 import { makePlan } from "./factory-plan.mjs";
@@ -368,3 +369,39 @@ test("out-of-scope behavior and malformed output are not quarantinable", async t
     assert.equal(attempt.checkpoint().ledger.entries[0].status, "rejected-response");
   }
 });
+
+for (const [reason, domain, edit] of [
+  ["unknown behavioral rule", browser.domain, c => {
+    contradict(c);
+    c.aliases.push({ ruleId: "missing-rule", terms: ["browser access"] });
+  }],
+  ["duplicate reference or id", browser.domain, c => {
+    contradict(c);
+    c.concepts[0].terms.push("browser launch");
+  }],
+  ["wrong evidence for default-memory-store", "storage", c => {
+    const rule = c.rules.find(r => r.when === "default-memory-store");
+    rule.outcome = "queues-snapshot";
+    rule.evidence = [c.concepts[0].evidence[0]];
+  }],
+]) {
+  test("semantic conflict cannot mask " + reason, async t => {
+    const packet = current.packets.find(p => p.domain === domain);
+    const inputs = { ...current, packets: [packet, short.packets[1]] };
+    const attempt = session(t, { edit: c => { if (c.domain === domain) edit(c); } });
+    await assert.rejects(attempt.run(inputs), /invalid-domain-claim/);
+    assert.deepEqual(attempt.calls, [domain]);
+    const { responses, ledger } = attempt.checkpoint();
+    assert.deepEqual(responses, []);
+    assert.equal(ledger.entries[0].status, "rejected-response");
+    assert.equal(ledger.accounting.estimatedMicroUsd, 425);
+    assert.deepEqual(ledger.pending, [inputs.packets[1].domain]);
+
+    const candidate = mockDomain(packet);
+    edit(candidate);
+    const { rejected } = mergeDomains({ packets: [packet] }, [{ domain, digest: packet.digest, candidate }]);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].reason.split("\n")[0], reason);
+    assert.equal(rejected[0].diagnostic, undefined);
+  });
+}
