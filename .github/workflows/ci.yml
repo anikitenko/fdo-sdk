@@ -156,7 +156,10 @@ jobs:
       - run: npm run verify:types:local
       - run: npm run verify:types:pack
       - run: npm run verify:knowledge
+      - if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--')
+        run: node scripts/generate-knowledge.mjs --release
       - run: npm run test:knowledge
+      - run: npm --offline run test:factory
       - name: Verify exact archive, detached authoring API and installed consumer
         shell: bash
         run: |

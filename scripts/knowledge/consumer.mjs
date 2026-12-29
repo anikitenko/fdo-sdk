@@ -3,19 +3,126 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { regularFile } from "../lib/package-path.mjs";
+import { binding } from "../lib/knowledge.mjs";
+import { assertReady } from "../lib/knowledge-quality.mjs";
+import { sha256Buffer, sha256File } from "../lib/authoring-api-lib.mjs";
 import { execFileSync } from "node:child_process";
 
+// Validate the installed exports without needing the original checkout's
+// generated source or its tests. Trust in the distribution still requires
+// the caller to verify the archive. Digests alone cannot authenticate a PR.
+function graph(bundle, facts) {
+  const { sources, concepts, grammar, recipes } = bundle;
+  const symbols = new Map(facts.symbols.map(s => [s.id, s]));
+  const index = items => {
+    const map = new Map(items.map(r => [r.id, r]));
+    assert.equal(items.length, map.size);
+    return map;
+  };
+  index([...concepts, ...grammar, ...recipes]);
+  const refs = index(sources), rules = index(grammar), flows = index(recipes);
+  const used = new Set();
+  function symbol(id) {
+    const s = symbols.get(id);
+    assert(s && s.id === "sym:" + s.exportKey + ":" + s.name);
+    return s;
+  }
+  for (const { id, kind, role, path, selector, sha256, symbolIds } of sources) {
+    for (const name of symbolIds) symbol(name);
+    const data = { kind, ...role ? { role } : {}, path, selector, sha256, symbolIds };
+    assert.equal(id, "ev-" + sha256Buffer(JSON.stringify(data)).slice(0, 24));
+  }
+  const citations = row => row.evidence.map(id => {
+    assert(refs.has(id));
+    used.add(id);
+    return refs.get(id);
+  });
+  function step(row, allowed) {
+    assert(allowed.includes(row.subject));
+    const target = symbol(row.subject);
+    if (target.importKind === "type-only") assert(["instance", "payload", "reference"].includes(row.receiver));
+    assert(citations(row).some(e => e.symbolIds.includes(row.subject)));
+  }
+  for (const c of concepts) {
+    const ids = [...c.symbolIds, ...c.relatedSymbolIds];
+    assert.equal(new Set(ids).size, ids.length);
+    const evidence = citations(c);
+    for (const id of ids) assert(!symbol(id).deprecated);
+    for (const id of c.symbolIds)
+      assert(evidence.some(e => e.kind === "declaration" && e.path === symbol(id).declarationPath && e.symbolIds.includes(id)));
+    for (const id of c.relatedSymbolIds)
+      assert(evidence.some(e => e.kind !== "declaration" && e.symbolIds.includes(id) &&
+        c.symbolIds.some(p => e.symbolIds.includes(p))));
+    assert.deepEqual(c.relatedConceptIds, concepts.filter(link =>
+      link.symbolIds.some(s => c.relatedSymbolIds.includes(s))).map(link => link.id).sort());
+    for (const id of c.ruleIds) {
+      const row = rules.get(id);
+      assert(row && row.domain === c.domain);
+      step(row, c.symbolIds);
+      rules.delete(id);
+    }
+    for (const id of c.recipeIds) {
+      const row = flows.get(id);
+      assert(row && row.domain === c.domain && row.steps.some(s => c.symbolIds.includes(s.subject)));
+      for (const s of row.steps) step(s, ids);
+      flows.delete(id);
+    }
+  }
+  assert(!rules.size && !flows.size && refs.size === used.size);
+}
+
+export function optionalGuide(load) {
+  const sdk = "@anikitenko/fdo-sdk/";
+  const facts = load(sdk + "authoring-api.json");
+  try {
+    const root = path.dirname(load.resolve(sdk + "package.json"));
+    const file = name => {
+      const expected = regularFile(root, "dist/" + name);
+      assert.equal(load.resolve(sdk + name), expected);
+      return expected;
+    };
+    const bytes = name => fs.readFileSync(file(name));
+    if (fs.statSync(file("knowledge.json")).size > 4 * 1024 * 1024) throw Error();
+    const bundle = load(sdk + "knowledge.json");
+    assert.equal(bundle.status, "generated");
+    assert.deepEqual(bundle, JSON.parse(bytes("knowledge.json")));
+    assert.deepEqual(facts, JSON.parse(bytes("authoring-api.json")));
+    const schema = bytes("knowledge.schema.json");
+    assert.equal(sha256Buffer(schema), sha256File(new URL("../knowledge.schema.json", import.meta.url)));
+    assert.equal(bundle.schemaSha256, sha256Buffer(schema));
+    const ajv = new Ajv2020({ strict: true });
+    assert(ajv.validate(JSON.parse(schema), bundle));
+    assert.deepEqual(bundle.sdk, binding(root, facts));
+    assert(ajv.validate(JSON.parse(bytes("authoring-api.schema.json")), facts));
+    graph(bundle, facts);
+    assertReady(bundle);
+    return { facts, guidance: bundle };
+  } catch {
+    return { facts, guidance: null };
+  }
+}
+
 export function prepareRecipes(fixture, load) {
-  // Only run reviewed recipe bytes that match local deterministic generation.
+  // Load optional guidance as inert data. Only compile the historical local fixtures.
   const bundle = load("@anikitenko/fdo-sdk/knowledge.json");
   const schema = load("@anikitenko/fdo-sdk/knowledge.schema.json");
   const validate = new Ajv2020({ strict: true }).compile(schema);
   assert(validate(bundle), JSON.stringify(validate.errors));
   assert.equal(bundle.sdk.sdkApiVersion, load("@anikitenko/fdo-sdk").FDO_SDK.API_VERSION);
+  const { facts, guidance } = optionalGuide(load);
+  assert.equal(bundle.sdk.contentsSha256, facts.package.contentsSha256);
+  assert.equal(bundle.sdk.version, load("@anikitenko/fdo-sdk/package.json").version);
+  assert.equal(Boolean(guidance), bundle.status === "generated");
+  if (!guidance) {
+    assert.equal(bundle.concepts.length + bundle.grammar.length + bundle.recipes.length, 0);
+    assert(facts.symbols.some(s => s.id === "sym:.:PluginRegistry"));
+  }
+  console.log("Installed knowledge", bundle.status, "and authoritative API", facts.symbols.length, "symbols");
   const dir = path.join(fixture, "recipes");
   fs.mkdirSync(dir);
-  for (const { id, source } of bundle.recipes) {
-    fs.writeFileSync(path.join(dir, id + ".ts"), source);
+  for (const id of ["bridge", "flush", "lifecycle", "setup"]) {
+    fs.copyFileSync(new URL("./recipes/" + id + ".ts", import.meta.url), path.join(dir, id + ".ts"));
   }
 }
 
@@ -133,7 +240,7 @@ export async function exerciseRecipes(fixture, load, sdk) {
   release();
   await pending;
   assert.equal(saved, true);
-  console.log("Packed recipes passed lifecycle, Communicator, memory denial, overlapping saves, retry and process restart.");
+  console.log("Historical recipe fixtures against installed SDK passed lifecycle, Communicator, memory denial, overlapping saves, retry and process restart.");
   const js = sdk.resolveRenderOnLoadSource(bindRefresh());
   return async ({ evaluate, check, click }) => {
     await evaluate(`

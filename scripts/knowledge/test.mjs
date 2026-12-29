@@ -5,19 +5,23 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { checkKnowledge, compileKnowledge, matchConcepts, verifyKnowledge } from "../lib/knowledge.mjs";
+import { checkCurated, curatedFixture } from "./curated.mjs";
+import { compileKnowledge, matchConcepts, verifyKnowledge } from "../lib/knowledge.mjs";
 import { verifyPackFileList } from "../lib/verify-types-pack-lib.mjs";
 
 const json = file => JSON.parse(fs.readFileSync(file));
-const bundle = json("dist/knowledge.json");
+const published = json("dist/knowledge.json");
+const bundle = curatedFixture();
 const api = json("dist/authoring-api.json");
-const validate = new Ajv2020({ strict: true }).compile(json("dist/knowledge.schema.json"));
+const validate = new Ajv2020({ strict: true }).compile(json("scripts/knowledge/curated.schema.json"));
+const validatePublic = new Ajv2020({ strict: true }).compile(json("dist/knowledge.schema.json"));
 const find = (records, id) => records.find(r => r.id === id);
 
 test("identical fresh compilations match dist and contain only the extension", () => {
   const first = compileKnowledge();
   assert.deepEqual(compileKnowledge(), first);
   for (const [file, bytes] of Object.entries(first)) assert.equal(fs.readFileSync("dist/" + file, "utf8"), bytes);
+  assert(validatePublic(published));
   assert(validate(bundle));
   assert.deepEqual(bundle.recipes.map(r => r.id), ["bridge", "flush", "lifecycle", "setup"]);
   assert(!("symbols" in bundle || "typeGraph" in bundle || "examples" in bundle));
@@ -49,7 +53,7 @@ test("legacy setup failures retrieve the frontend recommendation with ordinary t
     assert.deepEqual(matchConcepts(bundle, query), []);
 });
 
-test("published schema rejects incompatible, unsafe and malformed data", () => {
+test("historical curated schema rejects incompatible, unsafe and malformed data", () => {
   for (const mutate of [
     b => { b.grammar[0].text = " "; },
     b => { find(b.grammar, "legacy-setup-cleanup").relation = "must"; },
@@ -99,11 +103,11 @@ test("semantic validation rejects stale SDK identity, duplicates and invalid lin
   ]) {
     const copy = structuredClone(bundle);
     mutate(copy);
-    assert.throws(() => checkKnowledge(copy, api), undefined, String(mutate));
+    assert.throws(() => checkCurated(copy, api), undefined, String(mutate));
   }
   const unverified = structuredClone(api);
   find(unverified.examples, "ex:minimal-plugin").verification.passed = false;
-  assert.throws(() => checkKnowledge(bundle, unverified), /ex:minimal-plugin/);
+  assert.throws(() => checkCurated(bundle, unverified), /ex:minimal-plugin/);
 });
 
 test("exact replay rejects changed evidence, manifest bytes, examples and schema-valid edits", t => {
@@ -121,15 +125,15 @@ test("exact replay rejects changed evidence, manifest bytes, examples and schema
     assert.throws(() => verifyKnowledge(root), undefined, file);
     fs.writeFileSync(filename, before);
   }
-  const altered = structuredClone(bundle);
-  find(altered.grammar, "flush").text = "Skip the barrier.";
-  assert(validate(altered));
+  const altered = structuredClone(published);
+  altered.sdk.contentsSha256 = "0".repeat(64);
+  assert(validatePublic(altered));
   fs.writeFileSync(path.join(root, "dist/knowledge.json"), JSON.stringify(altered, null, 2) + "\n");
   assert.throws(() => verifyKnowledge(root), /altered knowledge.json/);
 });
 
 test("package policy rejects archive, proposal and undeclared dist files", () => {
-  const [pack] = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--dry-run", "--offline", "--json"]));
+  const [pack] = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--dry-run", "--offline", "--json", "--cache", ".npm-cache-pack"]));
   const paths = pack.files.map(f => f.path);
   verifyPackFileList(paths);
   for (const file of ["pilot/live.mjs", "inspection-v1/REPORT.md", "examples/raw/A.ts", "docs/REPORT.md",
@@ -140,7 +144,7 @@ test("package policy rejects archive, proposal and undeclared dist files", () =>
 });
 
 test("schema accepts SemVer build metadata and rejects invalid versions", () => {
-  const valid = version => validate({ ...bundle, sdk: { ...bundle.sdk, version } });
+  const valid = version => validatePublic({ ...published, sdk: { ...published.sdk, version } });
   for (const v of ["0.0.0", "1.17.0-rc.1+build.01", "1.0.0+01"]) assert(valid(v), v);
   for (const v of ["01.2.3", "1.2.3-01", "1.2.3-..", "1.2.3+", "1.2.3+bad..id", "1.2.3\n"]) assert(!valid(v), v);
 });

@@ -6,37 +6,79 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
+  contents: read
 
 concurrency:
-  group: release-please-${{ github.ref }}
+  group: release-please-main
   cancel-in-progress: false
 
 jobs:
-  release-please:
+  bootstrap:
+    if: github.repository == 'anikitenko/fdo-sdk' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     outputs:
-      releases_created: ${{ steps.release.outputs.releases_created }}
-    steps:
-      - id: release
-        uses: googleapis/release-please-action@v5
-        with:
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-
-  publish:
-    needs: release-please
-    if: needs.release-please.outputs.releases_created == 'true'
-    runs-on: ubuntu-latest
+      release: ${{ steps.intent.outputs.release }}
+      pr: ${{ steps.intent.outputs.pr }}
+      commit: ${{ steps.intent.outputs.commit }}
+      tree: ${{ steps.intent.outputs.tree }}
+      artifact: ${{ steps.intent.outputs.artifact }}
+      run: ${{ steps.intent.outputs.run }}
+      digest: ${{ steps.intent.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
-
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          registry-url: "https://registry.npmjs.org"
+      - id: intent
+        name: Resolve pending fdo-sdk-v release and durable verification receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/reconcile-release.mjs intent
+
+  # The action manages PRs. Its default release mode discovers pending
+  # releases again at execution time and cannot pin a single validated SHA.
+  release-please:
+    needs: bootstrap
+    if: needs.bootstrap.outputs.release == 'false' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: googleapis/release-please-action@v5
+        with:
+          target-branch: main
+          skip-github-release: true
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  verify:
+    needs: bootstrap
+    if: needs.bootstrap.outputs.release == 'true' && needs.bootstrap.outputs.artifact == '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.pack-release.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bootstrap.outputs.commit }}
+          persist-credentials: false
+      - run: |
+          test "$(git rev-parse HEAD)" = "${{ needs.bootstrap.outputs.commit }}"
+          test "$(git rev-parse HEAD^{tree})" = "${{ needs.bootstrap.outputs.tree }}"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
           cache: npm
 
       - run: npm ci
@@ -46,7 +88,7 @@ jobs:
       - run: npm run verify:docs
       - run: npm run verify:types:local
       - run: npm run verify:types:pack
-      - run: npm run verify:knowledge
+      - run: node scripts/generate-knowledge.mjs --release
       - run: npm run test:knowledge
       - name: Pack and verify exact release tarball
         id: pack-release
@@ -71,24 +113,101 @@ jobs:
           node scripts/verify-authoring-release.mjs --tarball "${TARBALL_PATH}"
           sha256sum --check "${RELEASE_DIR}/archive.sha256"
           cp dist/authoring-api.schema.json "${RELEASE_DIR}/authoring-api.schema.json"
-          echo "tarball_path=${TARBALL_PATH}" >> "${GITHUB_OUTPUT}"
+          git diff --exit-code HEAD
+          echo "digest=$(sha256sum "$TARBALL_PATH" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Upload Authoring API Release Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: authoring-api-release
+          name: authoring-api-release-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/fdo-release/authoring-api.json
             ${{ runner.temp }}/fdo-release/authoring-api.schema.json
           if-no-files-found: error
-      - name: Preflight publish context
-        run: |
-          echo "repo=${GITHUB_REPOSITORY}"
-          echo "ref=${GITHUB_REF}"
-          echo "workflow_ref=${GITHUB_WORKFLOW_REF}"
-          echo "tarball=${{ steps.pack-release.outputs.tarball_path }}"
-          npm config get registry
-      - name: Confirm the verified bytes before publication
-        run: sha256sum --check "${RUNNER_TEMP}/fdo-release/archive.sha256"
-      - run: npm publish "${{ steps.pack-release.outputs.tarball_path }}" --provenance --access public
+      - id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-sdk-${{ needs.bootstrap.outputs.commit }}
+          path: ${{ runner.temp }}/fdo-release/*.tgz
+          if-no-files-found: error
+          retention-days: 90
+
+  tag:
+    needs: [bootstrap, verify]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.bootstrap.outputs.release == 'true' &&
+      (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.bootstrap.outputs.artifact != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    env: &receipt
+      RELEASE_SHA: ${{ needs.bootstrap.outputs.commit }}
+      RELEASE_TREE: ${{ needs.bootstrap.outputs.tree }}
+      RELEASE_PR: ${{ needs.bootstrap.outputs.pr }}
+      EXPECTED: ${{ needs.bootstrap.outputs.digest || needs.verify.outputs.digest }}
+      ARCHIVE_RUN: ${{ needs.bootstrap.outputs.run || github.run_id }}
+      ARTIFACT_ID: ${{ needs.bootstrap.outputs.artifact || needs.verify.outputs.artifact }}
+    steps:
+      - *checkout
+      - &node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Record immutable archive identity before download or release operations
         env:
-          NODE_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/reconcile-release.mjs record
+      - &archive
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ env.ARTIFACT_ID }}
+          merge-multiple: true
+          run-id: ${{ env.ARCHIVE_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/verified
+      - name: Reconcile tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/reconcile-release.mjs tag
+
+  publish:
+    needs: [bootstrap, verify, tag]
+    if: "!cancelled() && github.ref == 'refs/heads/main' && needs.tag.result == 'success'"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+      id-token: write
+    env: *receipt
+    steps:
+      - *checkout
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+      - *archive
+      - name: Reconcile exact npm version and archive integrity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/reconcile-release.mjs publish
+
+  label:
+    needs: [bootstrap, verify, publish]
+    if: "!cancelled() && github.ref == 'refs/heads/main' && needs.publish.result == 'success'"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    env: *receipt
+    steps:
+      - *checkout
+      - *node
+      - *archive
+      - name: Recheck registry and finish Release Please labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/reconcile-release.mjs label

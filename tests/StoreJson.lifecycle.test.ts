@@ -25,6 +25,19 @@ describe('JSON storage backpressure and ownership', () => {
         fs.rmSync(directory, {recursive: true, force: true});
     });
 
+    it('retries the same value with a new mutation after a failed flush', async () => {
+        vi.mocked(atomicWriteFile).mockRejectedValueOnce(new Error('disk full'));
+        store.set('code', 'AB-12');
+        await expect(store.flush!()).rejects.toThrow('JSON storage write failed');
+        expect(store.get('code')).toBe('AB-12');
+        await expect(store.flush!()).rejects.toThrow('JSON storage write failed');
+        expect(atomicWriteFile).toHaveBeenCalledTimes(1);
+        store.set('code', 'AB-12');
+        await expect(store.flush!()).resolves.toBeUndefined();
+        expect(atomicWriteFile).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(vi.mocked(atomicWriteFile).mock.calls[1][1] as string)).toEqual({code: 'AB-12'});
+    });
+
     it('coalesces bursts while retaining only one running and one pending write', async () => {
         const blocked = gate();
         vi.mocked(atomicWriteFile).mockImplementationOnce(() => blocked.promise);

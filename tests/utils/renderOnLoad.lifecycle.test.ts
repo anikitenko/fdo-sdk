@@ -1,4 +1,4 @@
-import { createRenderOnLoadActionsSource, disposeRenderOnLoadActions } from '../../src';
+import { defineRenderOnLoadActions, createRenderOnLoadActionsSource, disposeRenderOnLoadActions } from '../../src';
 
 const originalWindow = globalThis.window;
 const originalDocument = globalThis.document;
@@ -111,4 +111,15 @@ test('cleanup failures and rejecting reporters never create unhandled rejections
     await Promise.resolve();
     await Promise.resolve();
     disposeRenderOnLoadActions(window, 'reporter');
+});
+
+test('defineRenderOnLoadActions detaches bindings on pagehide', () => {
+    const element = fixture();
+    const module = defineRenderOnLoadActions(options('end-to-end'));
+    new Function(String(module.source))();
+    element.dispatchEvent(new Event('click'));
+    expect((window as any).calls).toBe(1);
+    window.dispatchEvent(new Event('pagehide'));
+    element.dispatchEvent(new Event('click'));
+    expect((window as any).calls).toBe(1);
 });

@@ -10,7 +10,7 @@ import { after, test } from "node:test";
 import { load as yaml } from "js-yaml";
 import { sha256Buffer } from "../lib/authoring-api-lib.mjs";
 import { draftLimits, envelope, hash, mock, prepare } from "./proposal-contract.mjs";
-import { publicContext, promote, validateProposal } from "./proposal-review.mjs";
+import { publicContext, validateProposal } from "./proposal-review.mjs";
 import { validateDraft } from "./draft-review.mjs";
 import { propose } from "./proposal-transport.mjs";
 
@@ -20,9 +20,6 @@ const clean = { PATH: process.env.PATH, HOME: temp, TMPDIR: temp, GIT_CONFIG_NOS
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", env: clean }).trim();
 const read = file => fs.readFileSync(file);
 const root = "knowledge-candidates/";
-const cli = path.join(repo, "scripts/manual/knowledge-proposal.mjs");
-const run = (command, env) => execFileSync(process.execPath, [cli, command],
-  { env: { ...clean, ...env }, encoding: "utf8", stdio: "pipe" });
 const work = path.join(temp, "sdk");
 after(async () => {
   await new Promise(resolve => setImmediate(resolve));
@@ -34,7 +31,8 @@ process.chdir(work);
 git("switch", "--quiet", "--detach");
 fs.symlinkSync(path.join(repo, "node_modules"), "node_modules", "dir");
 fs.appendFileSync(".git/info/exclude", "\n/node_modules\n");
-fs.cpSync(path.join(repo, "dist"), "dist", { recursive: true });
+for (const file of ["package.json", "docs", "examples", "scripts/knowledge", "dist"])
+  fs.cpSync(path.join(repo, file), file, { recursive: true });
 const revision = git("rev-parse", "HEAD");
 const state = () => [git("status", "--porcelain"), git("ls-files", "--stage"), git("branch", "--show-current"),
   git("show-ref", "--heads"), ...["dist/knowledge.json", "dist/knowledge.schema.json"].map(f => sha256Buffer(read(f)))];
@@ -47,12 +45,10 @@ const candidate = proposal.candidate;
 const scoped = candidate.suggestion;
 const withClaim = fields => ({ ...proposal, candidate: { ...candidate, suggestion: { ...scoped, ...fields } } });
 
-test("workflow exposes distinct selectors and the packet replays verified identities and bounded excerpts", () => {
+test("historical packet replays verified identities and bounded excerpts", () => {
   const workflow = yaml(read(path.join(repo, ".github/workflows/knowledge-propose.yml")).toString());
-  const { kind, topic } = workflow.on.workflow_dispatch.inputs;
-  assert.deepEqual(kind.options, ["curated", "draft-v1"]);
-  assert.deepEqual(topic.options, ["none", "frontend-lifecycle", "persistence"]);
-  assert.equal(kind.default, "curated");
+  assert(!workflow.on.workflow_dispatch.inputs.topic);
+  assert(!workflow.on.workflow_dispatch.inputs.kind);
   assert.equal(workflow.jobs.propose.if.includes("run_attempt == 1"), true);
   assert.deepEqual(publicContext(config), packet);
   assert(packet.test.passed);
@@ -71,7 +67,7 @@ test("workflow exposes distinct selectors and the packet replays verified identi
   const bytes = read(selected);
   try {
     fs.appendFileSync(selected, " ");
-    assert.throws(() => publicContext(config), /Clean checkout/);
+    assert.throws(() => publicContext(config), /Altered package evidence/);
   } finally { fs.writeFileSync(selected, bytes); }
   assert.deepEqual(state(), original);
 });
@@ -195,43 +191,5 @@ test("draft approval binds topic, revision, larger budget and one attempt with n
     await assert.rejects(propose(packet, auth, transport(text, count)), /rejected-response/);
   }
   assert.equal(posts, 4);
-  assert.deepEqual(state(), original);
-});
-
-test("CLI rejects tampered bytes and promotion even with matching ordinary approval hashes", () => {
-  const offline = { ...config, INPUT_DIGEST: request.digest };
-  run("preflight", offline);
-  const input = read(root + "input.json");
-  fs.writeFileSync(root + "input.json", Buffer.concat([Buffer.from([239, 187, 191]), input]));
-  assert.throws(() => run("mock", offline));
-  fs.writeFileSync(root + "input.json", input);
-  const { proposalDigest } = JSON.parse(run("mock", offline));
-  const validation = { ...offline, PROPOSAL_DIGEST: proposalDigest };
-  const bytes = read(root + "proposal.json");
-  assert.equal(sha256Buffer(bytes), proposalDigest);
-  for (const bad of [Buffer.concat([Buffer.from([255]), bytes]), Buffer.concat([bytes, Buffer.from(" ")]),
-    Buffer.from(JSON.stringify(withClaim({ title: "A different scoped title" }))), Buffer.alloc(6145)]) {
-    fs.writeFileSync(root + "proposal.json", bad);
-    assert.throws(() => run("validate", validation));
-    assert(!fs.existsSync(root + "draft-review"));
-  }
-  fs.writeFileSync(root + "proposal.json", bytes);
-  const log = JSON.parse(run("validate", validation));
-  assert.equal(log.status, "unverified-needs-human-review");
-  assert(!fs.existsSync(root + "review"));
-  assert.equal(sha256Buffer(read(root + "draft-review/review.txt")), log.reviewSha256);
-  assert.equal(sha256Buffer(read(root + "draft-review/provenance.json")), log.provenanceSha256);
-  assert.deepEqual(read(root + "draft-review/draft.json"), bytes);
-  const cooked = envelope(live, candidate, "91", { input_tokens: 3000, output_tokens: 300, total_tokens: 3300 });
-  const artifact = Buffer.from("fake patch");
-  const approved = { ...profile, KIND: "curated", TOPIC: "none", INPUT_DIGEST: live.digest,
-    APPROVE_PROPOSAL: hash(cooked), APPROVE_PATCH: sha256Buffer(artifact) };
-  fs.mkdirSync(root + "review");
-  fs.writeFileSync(root + "review/proposal.json", JSON.stringify(cooked));
-  fs.writeFileSync(root + "review/changes.patch", artifact);
-  fs.writeFileSync(root + "review/report.json", "{}");
-  assert.throws(() => promote(approved, cooked, artifact, Buffer.from("{}")), /Curated proposals only/);
-  assert.throws(() => run("promote", approved));
-  assert.throws(() => run("promote", { ...approved, ...profile }));
   assert.deepEqual(state(), original);
 });

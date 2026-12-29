@@ -373,7 +373,7 @@ npm run build        # Build webpack bundle and emit TypeScript declarations
 npm run build:bundle # Build runtime bundle only
 npm run build:types  # Generate TypeScript declarations only
 npm run verify:knowledge # Replay generated knowledge after the full build
-npm run verify:pack  # Verify declarations, knowledge, recipes and npm pack contents
+npm run verify:pack  # Verify declarations, knowledge, SDK fixtures and npm pack contents
 ```
 
 Build artifacts required for publish:
@@ -388,6 +388,7 @@ Build artifacts required for publish:
 ```bash
 npm test             # Run Vitest tests
 npm run test:knowledge # Run offline contract tests after the full build
+npm run test:factory   # CI runs the offline transport, release and Chrome plugin rehearsals
 npm run test:coverage # Run tests with coverage report
 npm run coverage:open # Open coverage report in browser
 ```
@@ -405,24 +406,19 @@ The package includes strict verification gates before publishing:
 - no declaration files are present under `dist/@types/`
 - `package.json.types` or `exports["."].types` do not resolve to existing files
 - `npm pack --dry-run --json` does not include declaration files
-- knowledge replay, schema validation or packed recipe checks fail
+- knowledge replay, schema validation or historical recipe checks against the installed SDK fail
+
+#### SDK Knowledge Factory
+
+Generation is a separate manual operation. Normal builds compile the reviewed source offline. A fresh checkout publishes explicit `not_generated` metadata until an approved snapshot is merged. Use the [knowledge consumer contract](docs/SDK_KNOWLEDGE.md) for fallback and selection. The maintainer runbook lives in `scripts/manual/README.md` in the repository.
 
 #### Release Automation
 
-- CI (`.github/workflows/ci.yml`) runs on PRs and on pushes to `main`.
-- Release automation (`.github/workflows/release-please.yml`) runs on `main` and:
-  - opens/updates a release PR with version and changelog changes
-  - creates a release/tag when that release PR is merged
-  - publishes the package to npm with provenance when a new release is created
-- `CHANGELOG.md` is updated automatically by release-please during release PR updates.
+- CI runs on PRs and main pushes, including the credential-free factory tests.
+- Release Please maintains the version and changelog PR. For a token-created PR, click **Approve workflows to run** if GitHub shows that prompt. Wait for all required checks on its exact head.
+- The main-only release workflow verifies the merged release PR, including the knowledge policy, detached authoring manifest, fresh installation and browser checks. It creates the component tag and GitHub release at the verified merge SHA. Publication downloads and checks the same archive before sending it to npm with provenance.
 
-Typical fully automated flow:
-
-1. Merge feature/fix PRs to `main`.
-2. Merge the generated release PR.
-3. Release Please creates the release and publishes automatically.
-
-For an additive minor release, keep the `feat` Conventional Commit type on the merge to main. Check the generated release PR updates the package, lockfile, release manifest and changelog together. Leave versioning and tagging to release-please.
+For an additive minor release, keep the `feat` Conventional Commit type on the merge to main. Check the generated release PR updates the package, lockfile, Release Please manifest and changelog together. Keep main at the release merge until verification and tagging finish. The initial 1.17.0 release requires a reviewed guide with essential behavioral coverage.
 
 ## Documentation
 
