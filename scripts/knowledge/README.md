@@ -47,7 +47,11 @@ The consumer resolves the public JSON paths, compiles examples and trusted recip
 
 Use the [manual proposal runbook](../manual/README.md) only before selected releases. The workflow requires an explicit dispatch on reviewed main. A maintainer can skip it entirely. Run `node scripts/manual/knowledge-proposal.mjs self-test` after build for the offline transport, compilation and disposable promotion checks.
 
-Live inference needs its own approval. Independent validation produces a review artifact. A second maintainer can replay the proposal locally and prepare a separate knowledge-update PR. Only merged, reviewed source becomes compiler input. Keep provider credentials, requests and response artifacts out of the repository and npm.
+Live inference requires a named deployment reviewer on the `main`-only `knowledge-proposals` environment. The solo maintainer may approve their own deployment. The independent profile prevents self-review and requires another reviewer. In both profiles, after preflight save `KNOWLEDGE_APPROVAL` as `<decimal GitHub run ID>:<reviewed input SHA-256>` **before** approving the waiting deployment. Remove it as soon as `propose` ends, including failure or cancellation. Follow the [approval sequence](../manual/README.md#separate-live-smoke-approval-plan).
+
+Verify current upper rates for each run, including possible default cache-write pricing. The [hosted solo smoke](../manual/README.md#hosted-solo-maintainer-smoke) in [run 52512319958](https://github.com/anikitenko/fdo-sdk/actions/runs/52512319958) used a time-bound Luna quote and had a maximum estimate of 6,656 microUSD. Reconcile actual charges against project billing.
+
+Independent automated validation produces a review artifact. Deployment approval grants no authority to promote, merge or release. A second maintainer can replay the proposal locally and prepare a separate knowledge-update PR. Only merged, reviewed source becomes compiler input. Keep provider credentials, requests and response artifacts out of the repository and npm.
 
 ## Minor release procedure
 
