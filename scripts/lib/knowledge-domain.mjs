@@ -77,20 +77,21 @@ export const domainInstructions = [
 // Check precisely the schema subset above before handing off to independent
 // offline Ajv and graph validation. No provider SDK or build deps needed here.
 export class DomainShapeError extends Error {
-  constructor(path) {
+  constructor(path, expected) {
     super("malformed schema, symbol or citation outside domain");
     this.path = path;
+    this.expected = expected;
   }
 }
 export function checkDomainShape(schema, data) {
   function check(s, value, path) {
     // Pointers consist exclusively of schema keys and bounded array indices.
-    const require = condition => { if (!condition) throw new DomainShapeError(path); };
+    const require = condition => { if (!condition) throw new DomainShapeError(path, s); };
     if (s.$ref) return check(schema.$defs[s.$ref.split("/").at(-1)], value, path);
     if (s.type === "object") {
       require(value && typeof value === "object" && !Array.isArray(value));
       for (const key of s.required) {
-        if (!Object.hasOwn(value, key)) throw new DomainShapeError(path + "/" + key);
+        if (!Object.hasOwn(value, key)) throw new DomainShapeError(path + "/" + key, s.properties[key]);
         check(s.properties[key], value[key], path + "/" + key);
       }
       require(Object.keys(value).length === s.required.length);

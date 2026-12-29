@@ -35,6 +35,40 @@ node scripts/manual/factory.mjs validate
 
 Inspect the compact `candidate.json` as data. Its mock rows exercise the pipeline and cannot be promoted. The [mixed rehearsal](mixed-cases.mjs) injects an in-memory Responses transport into the protected runner. It checks all 59 current packets, mixed content, exclusion review, separately approved repair and a packed consumer. The [transaction tests](transport-cases.mjs) and [checkpoint tests](checkpoint-cases.mjs) cover ambiguity, timeout, refusal, overspend and recovery. They cannot verify model access, actual charges or provider compatibility.
 
+## Optional Debug Mode
+
+Debug is off by default. It adds private evidence to the existing mock, full, incremental, diagnostic and repair paths. It does not change the prompt, request budget, retry policy, validation decisions or promotion rules. Keep GitHub runner and step debug logging **off**. The factory's `debug` input is separate.
+
+### Hosted capture
+
+1. Once, outside the checkout, create a dedicated local key. Use a **new** directory and keep the PEM private. Store only the single base64 line printed by the last command as the GitHub Actions **repository variable** `KNOWLEDGE_DEBUG_PUBLIC_KEY`.
+
+   ```sh
+   umask 077
+   mkdir "$HOME/factory-private" &&
+     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$HOME/factory-private/debug.pem"
+   openssl pkey -in "$HOME/factory-private/debug.pem" -pubout -outform DER | openssl base64 -A
+   ```
+
+2. Select **debug** on the usual keyless preflight. Verify `plan.debug` against the SHA-256 of the public key, printed locally by `openssl pkey -in "$HOME/factory-private/debug.pem" -pubout -outform DER | openssl dgst -sha256`. A hosted mock with debug enabled can rehearse encryption and download without provider access. For a separately authorized live run select **debug** again, verify the new plan and fingerprint and use the usual fresh protected approval. A changed key or toggle changes the plan digest. Missing or invalid hosted keys, or failure to initialize the encrypted destination, stop before sending.
+3. Download the **knowledge-debug** artifact within one day even if collection failed. Extract the `.jwe` files together into `$HOME/factory-private/encrypted`. From the same reviewed checkout run the following with Node 24.22.3. Use a fresh output directory for each run.
+
+   ```sh
+   dir="$HOME/factory-private"
+   node scripts/manual/factory-debug.mjs decrypt "$dir/encrypted" "$dir/debug.pem" "$dir/decoded"
+   node scripts/manual/factory-debug.mjs replay "$dir/decoded"
+   ```
+
+Replay needs no key or network. It reprocesses the original bytes, metering and SDK validation in order using the saved inventory and preceding accepted rows. It checks the request hash, failure and disposition. Its compact output identifies the failed predicate and pointer. Inspect the corresponding private `000.json`, `001.json`, etc. for expected and actual values. Use `request.body` for the exact posted JSON object, including instructions and packet input. `responseBase64` holds original response bytes. `provider.texts` includes partial output text. Provider pointers are relative to the response and candidate pointers to the extracted JSON. An empty pointer refers to the root. A transport failure can have no response bytes. Replay checks the recorded transport outcome without opening a socket.
+
+For local private capture set `KNOWLEDGE_DEBUG=true` before both commands in the keyless mock rehearsal, with no public key configured. Run `node scripts/manual/factory-debug.mjs replay knowledge-candidates/debug`. The new directory uses mode 0700 and files use 0600. Live dispatch still requires the protected workflow.
+
+### Boundaries
+
+Hosted capture writes only compact JWE files with fresh AES-256-GCM keys wrapped by RSA-OAEP-256. The private key never enters Actions. The shared context is capped at 16 MiB, each of at most 128 attempt files at 1 MiB before encryption. Request, response and candidate limits still apply. Oversized or interrupted streams can retain only a bounded prefix. The only response header values collected are the bounded provider request ID and a JSON content-type check. Credential reflections cause withholding and prevent exact replay. No raw exception messages enter traces. Treat decrypted data as sensitive, untrusted evidence. Keep it outside the repository and never upload it. Compare the trace plan hash to the approved run. Debug files are never recovery, promotion or release inputs.
+
+An abrupt runner loss can leave only a reservation or no upload. Reconcile usage before any independent future decision. Run 52592806782 reported 4,096 output tokens and `refusal-or-incomplete` on its second request. That evidence does not establish the failed predicate. The synthetic truncation and refusal cases are independent fixtures. Debug cannot reconstruct a historical reply or authorize another attempt.
+
 ## Single-domain diagnostic after independent review
 
 Keep live spending on hold until separately authorized. A diagnostic is a new, paid experiment if dispatched live. It cannot resume a run, seed generation, approve a snapshot or authorize release.

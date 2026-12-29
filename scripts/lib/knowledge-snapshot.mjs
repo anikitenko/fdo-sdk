@@ -65,7 +65,7 @@ function orderedSteps(steps, claim, path, reject) {
   }
 }
 
-function validateDomain(packet, candidate, names) {
+function validateDomain(packet, candidate, names, probe) {
   const schema = domainSchema(packet);
   try { checkDomainShape(schema, candidate); }
   catch (error) {
@@ -73,6 +73,7 @@ function validateDomain(packet, candidate, names) {
     fail(error.message, error.path, "schema", "invalid-domain-shape");
   }
   const { concepts, rules, recipes, abstentions, aliases, observations, compositions } = candidate;
+  probe?.stage("domain.labels");
   const conditions = schema.$defs.when.enum;
   function validateText(text, path, group) {
     if (!searchLabel(text, packet, group))
@@ -85,6 +86,7 @@ function validateDomain(packet, candidate, names) {
   for (const [group, rows] of Object.entries({ recipes, observations, compositions }))
     rows.forEach((row, i) => validateText(row.intent, `/${group}/${i}/intent`, group));
   if (!concepts.length && !abstentions.length) fail("silent empty response");
+  probe?.stage("domain.references");
   const claimIds = new Set();
   for (const [group, records] of Object.entries({ concepts, rules, recipes, observations, compositions }))
     for (const [i, row] of records.entries()) {
@@ -140,6 +142,7 @@ function validateDomain(packet, candidate, names) {
     for (const id of evidence) used.add(id);
     return { subject, scope, receiver, action, when, outcome, evidence: sorted(evidence) };
   }
+  probe?.stage("domain.evidence");
   const output = emptyData();
   const conceptById = idMap(concepts);
   for (const [index, c] of concepts.entries()) {
@@ -171,6 +174,7 @@ function validateDomain(packet, candidate, names) {
       relatedSymbolIds: sorted(c.relatedSymbolIds), ruleIds: linked(rules), recipeIds: linked(recipes),
       evidence: sorted(c.evidence) });
   }
+  probe?.stage("domain.behavior");
   for (const [i, r] of rules.entries()) {
     const c = conceptById.get(r.conceptId);
     if (!c) fail("unresolved rule concept", "/rules/" + i + "/conceptId");
@@ -200,6 +204,7 @@ function validateDomain(packet, candidate, names) {
   // Review-only discoveries are never merged into the publishable graph.
   // Return citation identities alongside the report, including spans that
   // are not otherwise used by the reviewed guide.
+  probe?.stage("domain.discoveries");
   const discoveries = [];
   const pending = (kind, row) => {
     discoveries.push({ ...row, domain: packet.domain, kind, verification: "unverified", review: "pending",
@@ -264,7 +269,7 @@ function validateDomain(packet, candidate, names) {
 
 // Collision rejection is atomic per domain. Never silently resolve competing
 // guidance by response order. A conflict requires repair or explicit exclusion.
-export function mergeDomains(facts, domains, exclusions = []) {
+export function mergeDomains(facts, domains, exclusions = [], probe) {
   const data = emptyData();
   const rejected = [], discoveries = [];
   const coverage = { analyzed: 0, indexedDomains: 0, actionableDomains: 0, abstained: 0, gaps: [], domains: [] };
@@ -301,7 +306,9 @@ export function mergeDomains(facts, domains, exclusions = []) {
       if (row.digest !== packet.digest) fail("stale evidence packet");
       coverage.analyzed++;
       if (row.quarantine) throw new SemanticRejection(row.quarantine.code, row.quarantine);
-      const part = validateDomain(packet, row.candidate, names);
+      const observer = row === domains.at(-1) ? probe : undefined;
+      const part = validateDomain(packet, row.candidate, names, observer);
+      observer?.stage("domain.merge");
       const phrases = new Set(), recipeNames = new Set();
       for (const [i, c] of part.concepts.entries()) for (const [j, term] of c.terms.entries()) {
         const pointer = `/concepts/${i}/terms/${j}`;
