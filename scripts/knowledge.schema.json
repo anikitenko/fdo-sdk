@@ -1,306 +1,598 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://docs.sdk.fdo.alexvwan.me/schemas/knowledge/1.0.0",
-  "title": "FDO SDK authoring knowledge",
+  "$id": "https://docs.sdk.fdo.alexvwan.me/schemas/knowledge/2.0.0",
+  "title": "FDO SDK semantic knowledge",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "schemaSha256", "sdk", "sources", "grammar", "concepts", "recipes"],
+  "required": [
+    "schemaVersion",
+    "schemaSha256",
+    "sdk",
+    "status",
+    "snapshot",
+    "concepts",
+    "grammar",
+    "recipes",
+    "sources"
+  ],
   "properties": {
-    "schemaVersion": {"const": "1.0.0"},
-    "schemaSha256": {"$ref": "#/$defs/hash"},
+    "schemaVersion": {
+      "const": "2.0.0"
+    },
+    "schemaSha256": {
+      "$ref": "#/$defs/hash"
+    },
     "sdk": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "version", "sdkApiVersion", "contentsSha256", "authoringApiSha256", "authoringSchemaSha256"],
+      "required": [
+        "name",
+        "version",
+        "sdkApiVersion",
+        "contentsSha256",
+        "authoringApiSha256",
+        "authoringSchemaSha256"
+      ],
       "properties": {
-        "name": {"const": "@anikitenko/fdo-sdk"},
-        "version": {"$ref": "#/$defs/version"},
-        "sdkApiVersion": {"$ref": "#/$defs/version"},
-        "contentsSha256": {"$ref": "#/$defs/hash"},
-        "authoringApiSha256": {"$ref": "#/$defs/hash"},
-        "authoringSchemaSha256": {"$ref": "#/$defs/hash"}
-      }
-    },
-    "sources": {
-      "type": "array",
-      "minItems": 26,
-      "maxItems": 26,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "origin", "path", "selector", "sha256"],
-        "properties": {
-          "id": {"$ref": "#/$defs/sourcesId"},
-          "origin": {"enum": ["package", "repository"]},
-          "path": {
-            "type": "string",
-            "maxLength": 200,
-            "pattern": "^(Assistant\\.md|(docs|dist|src|examples)/([@a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)+)$"
-          },
-          "selector": {"type": "string", "maxLength": 160, "pattern": "^(heading|member|pointer|line):.+"},
-          "sha256": {"$ref": "#/$defs/hash"}
+        "name": {
+          "const": "@anikitenko/fdo-sdk"
+        },
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "sdkApiVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "contentsSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "authoringApiSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "authoringSchemaSha256": {
+          "$ref": "#/$defs/hash"
         }
       }
     },
-    "grammar": {
-      "type": "array",
-      "minItems": 22,
-      "maxItems": 22,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "subject", "relation", "when", "text", "evidence"],
-        "properties": {
-          "id": {"$ref": "#/$defs/grammarId"},
-          "subject": {"type": "string", "pattern": "^sym:\\.:[A-Za-z0-9_]+(#[A-Za-z0-9_]+)?$", "maxLength": 140},
-          "relation": {"enum": ["must", "should", "forbid", "requiresGrant", "requiresConfiguration"]},
-          "when": {"enum": ["always", "json", "static-preview"]},
-          "grants": {"const": ["storage", "storage.json"]},
-          "text": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S"},
-          "evidence": {"type": "array", "$ref": "#/$defs/ids", "minItems": 1, "items": {"$ref": "#/$defs/sourcesId"}}
+    "status": {
+      "enum": [
+        "generated",
+        "not_generated",
+        "stale"
+      ]
+    },
+    "snapshot": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/snapshot"
         },
-        "if": {"properties": {"relation": {"const": "requiresGrant"}}},
-        "then": {
-          "required": ["grants"],
-          "properties": {"grants": true, "when": {"const": "json"}, "subject": {"const": "sym:.:PluginRegistry#useStore"}}
-        },
-        "else": {"properties": {"grants": false}},
-        "allOf": [
-          {
-            "if": {"properties": {"id": {"const": "legacy-setup-cleanup"}}},
-            "then": {
-              "properties": {
-                "subject": {"const": "sym:.:defineRenderOnLoadActions"},
-                "relation": {"const": "should"},
-                "when": {"const": "always"},
-                "evidence": {"const": ["legacySetup", "legacyRollback"]}
-              }
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "store-phase"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:PluginRegistry#useStore"}, "relation": {"const": "forbid"}, "when": {"const": "always"}}
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "grants"}}},
-            "then": {
-              "properties": {
-                "subject": {"const": "sym:.:PluginRegistry#useStore"},
-                "relation": {"const": "requiresGrant"},
-                "when": {"const": "json"}
-              }
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "root"}}},
-            "then": {
-              "properties": {
-                "subject": {"const": "sym:.:PluginRegistry#useStore"},
-                "relation": {"const": "requiresConfiguration"},
-                "when": {"const": "json"}
-              }
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "declare"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:PluginRegistry#useStore"}, "relation": {"const": "should"}, "when": {"const": "json"}}
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "fallback"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:PluginRegistry#useStore"}, "relation": {"const": "should"}, "when": {"const": "json"}}
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "flush"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:StoreLifecycle#flush"}, "relation": {"const": "must"}, "when": {"const": "json"}}
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "retry"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:StoreLifecycle#flush"}, "relation": {"const": "should"}, "when": {"const": "json"}}
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "set-only"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:StoreType#set"}, "relation": {"const": "forbid"}, "when": {"const": "json"}}
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "preview"}}},
-            "then": {
-              "properties": {"subject": {"const": "sym:.:FDO_SDK#render"}, "relation": {"const": "forbid"}, "when": {"const": "static-preview"}}
-            }
-          }
-        ]
-      }
+        {
+          "type": "null"
+        }
+      ]
     },
     "concepts": {
       "type": "array",
-      "minItems": 5,
-      "maxItems": 5,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "aliases", "symbolIds", "ruleIds", "exampleIds", "recipeIds", "phrases"],
-        "properties": {
-          "id": {"$ref": "#/$defs/conceptsId"},
-          "aliases": {
-            "type": "array",
-            "$ref": "#/$defs/ids",
-            "minItems": 1,
-            "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "not": {"enum": ["plugin", "retry", "failed", "requests", "markup"]}}
-          },
-          "symbolIds": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 64,
-            "uniqueItems": true,
-            "items": {"type": "string", "pattern": "^sym:\\.:[A-Za-z0-9_]+$", "maxLength": 100}
-          },
-          "ruleIds": {"type": "array", "$ref": "#/$defs/ids", "minItems": 1, "items": {"$ref": "#/$defs/grammarId"}},
-          "exampleIds": {
-            "type": "array",
-            "maxItems": 16,
-            "uniqueItems": true,
-            "items": {"type": "string", "maxLength": 100, "pattern": "^ex:[a-z0-9-]+$"}
-          },
-          "recipeIds": {"$ref": "#/$defs/ids", "type": "array", "items": {"$ref": "#/$defs/recipesId"}},
-          "phrases": {
-            "type": "array",
-            "maxItems": 32,
-            "uniqueItems": true,
-            "items": {"type": "string", "maxLength": 80, "pattern": "^[a-z][a-z0-9-]*( [a-z][a-z0-9-]*)+$"}
-          }
-        },
-        "allOf": [
-          {
-            "if": {"properties": {"id": {"const": "lifecycle"}}},
-            "then": {
-              "properties": {
-                "ruleIds": {"const": ["sync-init", "metadata", "sync-render", "backend-cleanup"]},
-                "recipeIds": {"const": ["lifecycle"]}
-              }
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "bridge"}}},
-            "then": {"properties": {"ruleIds": {"const": ["host-message", "validate", "null-result"]}, "recipeIds": {"const": ["bridge"]}}}
-          },
-          {
-            "if": {"properties": {"id": {"const": "frontend"}}},
-            "then": {
-              "properties": {
-                "ruleIds": {"const": ["self-contained", "teardown", "legacy-setup-cleanup", "duplicate", "late-response", "safe-text"]},
-                "recipeIds": {"const": ["setup"]}
-              }
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "persistence"}}},
-            "then": {
-              "properties": {
-                "ruleIds": {"const": ["store-phase", "grants", "root", "declare", "fallback", "flush", "retry", "set-only"]},
-                "recipeIds": {"const": ["flush"]}
-              }
-            }
-          },
-          {
-            "if": {"properties": {"id": {"const": "preview"}}},
-            "then": {"properties": {"ruleIds": {"const": ["preview", "safe-text"]}, "recipeIds": {"const": []}}}
-          }
-        ]
-      }
+        "$ref": "#/$defs/concept"
+      },
+      "minItems": 0,
+      "maxItems": 1024
+    },
+    "grammar": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      },
+      "minItems": 0,
+      "maxItems": 1536
     },
     "recipes": {
       "type": "array",
-      "minItems": 4,
-      "maxItems": 4,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "language", "source", "sha256"],
-        "properties": {
-          "id": {"$ref": "#/$defs/recipesId"},
-          "language": {"const": "typescript"},
-          "source": {"type": "string", "minLength": 1, "maxLength": 4096},
-          "sha256": {"$ref": "#/$defs/hash"}
-        }
+        "$ref": "#/$defs/recipe"
+      },
+      "minItems": 0,
+      "maxItems": 512
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/source"
+      },
+      "minItems": 0,
+      "maxItems": 6144
+    }
+  },
+  "if": {
+    "properties": {
+      "status": {
+        "const": "generated"
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "snapshot": {
+        "$ref": "#/$defs/snapshot"
+      },
+      "concepts": {
+        "type": "array",
+        "minItems": 1
+      },
+      "sources": {
+        "type": "array",
+        "minItems": 1
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "snapshot": {
+        "type": "null"
+      },
+      "concepts": {
+        "type": "array",
+        "maxItems": 0
+      },
+      "grammar": {
+        "type": "array",
+        "maxItems": 0
+      },
+      "recipes": {
+        "type": "array",
+        "maxItems": 0
+      },
+      "sources": {
+        "type": "array",
+        "maxItems": 0
       }
     }
   },
   "$defs": {
-    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
     "version": {
       "type": "string",
       "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
     },
-    "id": {"type": "string", "maxLength": 64, "pattern": "^[a-zA-Z][a-zA-Z0-9-]*$"},
-    "ids": {"type": "array", "uniqueItems": true, "maxItems": 64, "items": {"$ref": "#/$defs/id"}},
-    "sourcesId": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*$",
+      "maxLength": 100
+    },
+    "domain": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "maxLength": 48
+    },
+    "symbol": {
+      "type": "string",
+      "pattern": "^sym:\\.(?:/ui)?:[A-Za-z_$][A-Za-z0-9_$]*$",
+      "maxLength": 160
+    },
+    "evidenceId": {
+      "type": "string",
+      "pattern": "^ev-[0-9a-f]{24}$",
+      "maxLength": 100
+    },
+    "phrase": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*( [a-z0-9]+)*$",
+      "maxLength": 144
+    },
+    "term": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*( [a-z0-9]+)*$",
+      "maxLength": 60
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceSha256",
+        "contractSha256",
+        "origin",
+        "candidateSha256",
+        "snapshotSha256",
+        "decisionsSha256",
+        "publicSha256"
+      ],
+      "properties": {
+        "sourceSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "contractSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "origin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "revision",
+            "runId",
+            "model",
+            "planSha256"
+          ],
+          "properties": {
+            "revision": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{40}$",
+              "maxLength": 100
+            },
+            "runId": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,19}$",
+              "maxLength": 100
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$",
+              "maxLength": 100
+            },
+            "planSha256": {
+              "$ref": "#/$defs/hash"
+            }
+          }
+        },
+        "candidateSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "snapshotSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "decisionsSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "publicSha256": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    },
+    "concept": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "domain",
+        "terms",
+        "symbolIds",
+        "relatedSymbolIds",
+        "relatedConceptIds",
+        "ruleIds",
+        "recipeIds",
+        "evidence"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "domain": {
+          "$ref": "#/$defs/domain"
+        },
+        "terms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/term"
+          },
+          "minItems": 1,
+          "maxItems": 6,
+          "uniqueItems": true
+        },
+        "symbolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/symbol"
+          },
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true
+        },
+        "relatedSymbolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/symbol"
+          },
+          "minItems": 0,
+          "maxItems": 4,
+          "uniqueItems": true
+        },
+        "relatedConceptIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "maxItems": 1024,
+          "uniqueItems": true
+        },
+        "ruleIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "maxItems": 12,
+          "uniqueItems": true
+        },
+        "recipeIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "maxItems": 4,
+          "uniqueItems": true
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidenceId"
+          },
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "domain",
+        "relation",
+        "scope",
+        "subject",
+        "action",
+        "evidence",
+        "receiver",
+        "when",
+        "outcome"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "domain": {
+          "$ref": "#/$defs/domain"
+        },
+        "relation": {
+          "$ref": "#/$defs/relation"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "subject": {
+          "$ref": "#/$defs/symbol"
+        },
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidenceId"
+          },
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true
+        },
+        "receiver": {
+          "$ref": "#/$defs/receiver"
+        },
+        "when": {
+          "$ref": "#/$defs/when"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "action",
+        "evidence",
+        "scope",
+        "receiver",
+        "when",
+        "outcome"
+      ],
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/symbol"
+        },
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidenceId"
+          },
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "receiver": {
+          "$ref": "#/$defs/receiver"
+        },
+        "when": {
+          "$ref": "#/$defs/when"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        }
+      }
+    },
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "domain",
+        "intent",
+        "steps"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "domain": {
+          "$ref": "#/$defs/domain"
+        },
+        "intent": {
+          "$ref": "#/$defs/phrase"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 2,
+          "maxItems": 6,
+          "uniqueItems": true
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "path",
+        "selector",
+        "sha256",
+        "symbolIds"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/evidenceId"
+        },
+        "kind": {
+          "enum": [
+            "declaration",
+            "test",
+            "example",
+            "source"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^(src|examples|tests|dist/@types)/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.ts$",
+          "maxLength": 200
+        },
+        "selector": {
+          "type": "string",
+          "pattern": "^bytes:[0-9]+-[0-9]+$",
+          "maxLength": 100
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "symbolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/symbol"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "role": {
+          "$ref": "#/$defs/domain"
+        }
+      }
+    },
+    "scope": {
       "enum": [
-        "async",
-        "barrier",
-        "binding",
-        "cleanup",
-        "dispatch",
-        "entry",
-        "failure",
-        "flush",
-        "grants",
-        "host",
-        "hostDeclaration",
-        "init",
-        "initializer",
-        "legacyRollback",
-        "legacySetup",
-        "memory",
-        "metadata",
-        "preview",
-        "render",
-        "setup",
-        "snapshot",
-        "storage",
-        "store",
-        "teardown",
-        "text",
-        "validation"
+        "example",
+        "backend",
+        "frontend"
       ]
     },
-    "grammarId": {
+    "receiver": {
       "enum": [
-        "backend-cleanup",
-        "declare",
-        "duplicate",
-        "fallback",
-        "flush",
-        "grants",
-        "host-message",
-        "late-response",
-        "legacy-setup-cleanup",
-        "metadata",
-        "null-result",
-        "preview",
-        "retry",
-        "root",
-        "safe-text",
-        "self-contained",
-        "set-only",
-        "store-phase",
-        "sync-init",
-        "sync-render",
-        "teardown",
-        "validate"
+        "reference",
+        "static",
+        "instance",
+        "payload",
+        "generated-listeners",
+        "controller"
       ]
     },
-    "conceptsId": {"enum": ["bridge", "frontend", "lifecycle", "persistence", "preview"]},
-    "recipesId": {"enum": ["bridge", "flush", "lifecycle", "setup"]}
+    "action": {
+      "enum": [
+        "reference",
+        "registerPlugin",
+        "callInit",
+        "trackResource",
+        "dispose",
+        "useStore",
+        "flush",
+        "set",
+        "UI_MESSAGE",
+        "pagehide",
+        "select",
+        "destroy"
+      ]
+    },
+    "when": {
+      "enum": [
+        "example",
+        "sdk-construction",
+        "plugin-initialization",
+        "thenable-init-result",
+        "acquire-resource",
+        "shutdown",
+        "json-storage",
+        "json-acquisition",
+        "default-memory-store",
+        "json-mutation",
+        "json-successful-write",
+        "json-failed-write-before-later-success",
+        "json-retry-same-value-after-failed-flush",
+        "named-handler",
+        "mounted-bindings",
+        "disabled-tab",
+        "view-teardown"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "illustrated",
+        "registers-instance",
+        "synchronous-required",
+        "throws",
+        "registers-cleanup",
+        "runs-cleanup",
+        "requires-storage-and-storage.json",
+        "requires-configured-root",
+        "nonpersistent",
+        "queues-snapshot",
+        "resolves-after-write",
+        "rejects",
+        "queues-new-write",
+        "dispatches-content-and-replies",
+        "detaches-listeners",
+        "removes-listeners"
+      ]
+    },
+    "relation": {
+      "enum": [
+        "prefer",
+        "invariant",
+        "avoid"
+      ]
+    }
   }
 }

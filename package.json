@@ -253,7 +253,8 @@
     "build:ui": "webpack --config webpack.ui.config.cjs",
     "build:ui-contract": "node scripts/generate-ui-contract.cjs",
     "build:knowledge": "tsc --project scripts/knowledge/tsconfig.json && node scripts/generate-knowledge.mjs",
-    "test:knowledge": "node --test scripts/knowledge/test.mjs scripts/knowledge/archive-cases.mjs",
+    "test:knowledge": "node --test scripts/knowledge/test.mjs scripts/knowledge/archive-cases.mjs scripts/knowledge/inventory-cases.mjs scripts/knowledge/snapshot-cases.mjs scripts/knowledge/acceptance-cases.mjs",
+    "test:factory": "node --test scripts/manual/factory-cases.mjs scripts/manual/checkpoint-cases.mjs scripts/knowledge/release-cases.mjs scripts/knowledge/evaluation/evaluation-cases.mjs",
     "verify:knowledge": "node scripts/generate-knowledge.mjs --check"
   },
   "devDependencies": {

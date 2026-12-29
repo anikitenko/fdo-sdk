@@ -1,4 +1,4 @@
-// Explicit manual suite. The only Git writes are to new disposable clones.
+// Offline comparison with the pilot protocol in a disposable workspace.
 // No API credentials are read from the invoking environment.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -9,10 +9,9 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { after, test } from "node:test";
 import { load as yaml } from "js-yaml";
-import { sha256Buffer } from "../lib/authoring-api-lib.mjs";
 import { verifyPackFileList } from "../lib/verify-types-pack-lib.mjs";
-import { hash, limits, mock, prepare } from "./proposal-contract.mjs";
-import { publicContext, review, promote, validateProposal } from "./proposal-review.mjs";
+import { limits, mock, prepare } from "./proposal-contract.mjs";
+import { publicContext, validateProposal } from "./proposal-review.mjs";
 import { propose } from "./proposal-transport.mjs";
 
 const repo = process.cwd();
@@ -28,16 +27,12 @@ after(async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const origin = path.join(dir, "source.git");
 const work = path.join(dir, "sdk");
-git("clone", "--quiet", "--bare", "--no-hardlinks", repo, origin);
-git("-C", origin, "branch", "--force", "main", "HEAD");
-git("clone", "--quiet", "--no-hardlinks", "-b", "main", origin, work);
+git("clone", "--quiet", "--no-hardlinks", repo, work);
 process.chdir(work);
-git("switch", "--quiet", "--detach", "origin/main");
 fs.symlinkSync(path.join(repo, "node_modules"), "node_modules", "dir");
-fs.appendFileSync(".git/info/exclude", "\n/node_modules\n");
-fs.cpSync(path.join(repo, "dist"), "dist", { recursive: true });
+for (const file of ["package.json", "docs", "examples", "scripts/knowledge", "dist"])
+  fs.cpSync(path.join(repo, file), file, { recursive: true });
 const context = publicContext();
 const { revision } = context;
 const config = { MODE: "live", MODEL: "gpt-6-luna", RATE: "150,800,10000",
@@ -96,23 +91,24 @@ test("ordinary CI, tests, pack and release have no path to the live adapter", ()
   const manual = yaml(read(path.join(workflows, "knowledge-propose.yml")));
   assert.deepEqual(Object.keys(manual.on), ["workflow_dispatch"]);
   assert.deepEqual(manual.permissions, { contents: "read" });
-  assert.deepEqual(Object.keys(manual.jobs), ["preflight", "propose", "validate"]);
+  assert.deepEqual(Object.keys(manual.jobs), ["preflight", "propose", "validate", "promote", "pull_request"]);
   assert.match(manual.jobs.propose.environment, /knowledge-proposals/);
   assert.match(manual.jobs.propose.if, /run_attempt == 1/);
   const secretSteps = manual.jobs.propose.steps.filter(s => s.env?.OPENAI_API_KEY);
   assert.equal(secretSteps.length, 1);
-  assert.equal(secretSteps[0].if, "inputs.mode == 'live'");
+  assert.equal(secretSteps[0].if, "inputs.action == 'live'");
   for (const job of [manual.jobs.preflight, manual.jobs.validate]) {
     assert.doesNotMatch(JSON.stringify(job), /secrets\.|OPENAI_API_KEY|knowledge-proposal.mjs live/);
   }
-  const files = ["package.json", ".github/workflows/ci.yml", ".github/workflows/release-please.yml",
-    ...git("ls-files", "scripts", "src").split("\n").filter(f => !f.startsWith("scripts/manual/") && /\.[cm]?js$|\.ts$/.test(f))];
+  const files = [ ".github/workflows/ci.yml", ".github/workflows/release-please.yml",
+    ...git("ls-files", "scripts", "src").split("\n").filter(f => !f.startsWith("scripts/manual/") && !f.startsWith("scripts/knowledge/") && /\.[cm]?js$|\.ts$/.test(f))];
   for (const file of files) {
     const text = read(path.join(repo, file));
     // The compiler inventory test deliberately tries to include this forbidden file.
     const source = file === "scripts/knowledge/test.mjs" ? text.replace('"scripts/manual/knowledge-proposal.mjs"', '""') : text;
     assert.doesNotMatch(source, /api\.openai\.com|OPENAI_API_KEY|knowledge-proposal\.mjs|proposal-transport|scripts\/manual\//, file);
   }
+  assert.doesNotMatch(JSON.stringify(JSON.parse(read("package.json")).scripts.build), /manual|factory/);
   const [pack] = JSON.parse(execFileSync("npm", ["pack", "--offline", "--ignore-scripts", "--dry-run", "--json"],
     { cwd: repo, env: cleanEnv }));
   const inventory = pack.files.map(f => f.path);
@@ -203,31 +199,6 @@ test("HTTP failures, redirects, malformed, oversized, incomplete, refusal and wr
   }
 });
 
-test("mock CLI exercises preflight, independent replay, fixed paths and bounded review artifacts offline", () => {
-  resetFixture();
-  fs.rmdirSync(folder);
-  const offline = prepare(context, { MODE: "mock" });
-  const run = (...args) => execFileSync(process.execPath, [cli, ...args], {
-    env: { ...cleanEnv, MODE: "mock", REVIEWED_REVISION: revision, INPUT_DIGEST: offline.digest },
-    stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
-  });
-  assert.throws(() => run("preflight", "../anything"));
-  assert.equal(JSON.parse(run("digest")).digest, offline.digest);
-  assert.equal(JSON.parse(run("preflight")).digest, offline.digest);
-  const result = JSON.parse(run("mock"));
-  assert.equal(result.outcome, "needs-review");
-  const report = JSON.parse(run("validate"));
-  assert.equal(result.proposalDigest, report.proposalDigest);
-  const patch = read(folder + "/review/changes.patch");
-  assert.equal(report.patchSha256, sha256Buffer(patch));
-  assert(Buffer.byteLength(patch) <= 8192);
-  assert.equal(git("status", "--porcelain"), "");
-  assert.throws(() => run("promote"));
-  fs.unlinkSync(folder + "/proposal.json");
-  fs.symlinkSync("review/proposal.json", folder + "/proposal.json");
-  assert.throws(() => run("validate"));
-});
-
 test("contradictory guidance, arbitrary paths, stale proposals and cross-rule evidence are rejected", async () => {
   resetFixture();
   const proposal = await propose(context, env, transport());
@@ -241,122 +212,10 @@ test("contradictory guidance, arbitrary paths, stale proposals and cross-rule ev
     { conceptId: "bridge" }, { recipeId: "../../bad" }, { recipeId: "bridge" },
     { text: "Skip flush" }, { source: "process.exit(0)" }, { term: "retry\nrun" },
   ]) assert.throws(() => validateProposal(request, { ...proposal, candidate: { ...candidate, ...patch } }));
-  assert.throws(() => review({ ...env, INPUT_DIGEST: "stale" }, proposal));
 });
 
-test("second approval replays exact patch and stages only canonical files on an isolated branch", async () => {
-  resetFixture();
-  const proposal = await propose(context, env, transport());
-  const { patch, report, changes } = review(env, proposal);
-  const approved = { ...config, INPUT_DIGEST: request.digest, REVIEWED_REVISION: revision,
-    APPROVE_PROPOSAL: report.proposalDigest, APPROVE_PATCH: report.patchSha256 };
-  const reportBytes = Buffer.from(JSON.stringify(report));
-  const extra = Buffer.concat([patch, Buffer.from("\ndiff --git a/README.md b/README.md\n")]);
-  assert.throws(() => promote({ ...approved, APPROVE_PROPOSAL: "" }, proposal, patch, reportBytes));
-  assert.throws(() => promote({ ...approved, APPROVE_PATCH: sha256Buffer(extra) }, proposal, extra, reportBytes));
-  assert.throws(() => promote(approved, { ...proposal, runId: "99" }, patch, reportBytes));
-  fs.writeFileSync("unrelated", "stop");
-  assert.throws(() => promote(approved, proposal, patch, reportBytes), /Clean checkout/);
-  fs.unlinkSync("unrelated");
-  const branch = "knowledge-update/" + revision;
-  git("-C", origin, "branch", branch, revision);
-  assert.throws(() => promote(approved, proposal, patch, reportBytes), /existing update/);
-  git("-C", origin, "branch", "-d", branch);
-  assert.equal(git("status", "--porcelain"), "");
-  assert.equal(promote(approved, proposal, patch, reportBytes), branch);
-  assert.equal(git("branch", "--show-current"), branch);
-  assert.equal(git("rev-parse", "HEAD"), revision);
-  assert.deepEqual(git("diff", "--cached", "--name-only").split("\n"), [...changes.keys()].sort());
-  for (const [file, bytes] of changes) assert.equal(read(file), bytes);
-  const receipt = JSON.parse(read("scripts/knowledge/provenance/" + request.digest + ".json"));
-  assert.equal(receipt.proposalDigest, hash(proposal));
-  assert.throws(() => promote(approved, proposal, patch, reportBytes));
-  assert.equal(calls, 1);
-});
-
-test("CLI binds the original approvals to exact bytes at all three artifact boundaries", () => {
-  const worktree = path.join(dir, "cli");
-  git("clone", "--quiet", "--no-hardlinks", "-b", "main", origin, worktree);
-  process.chdir(worktree);
-  git("switch", "--quiet", "--detach", "origin/main");
-  fs.symlinkSync(path.join(repo, "node_modules"), "node_modules", "dir");
-  fs.appendFileSync(".git/info/exclude", "\n/node_modules\n");
-  fs.cpSync(path.join(repo, "dist"), "dist", { recursive: true });
-  resetFixture();
-  const stub = path.join(dir, "intercept.cjs");
-  const posts = path.join(dir, "posts");
-  fs.writeFileSync(posts, "");
-  fs.writeFileSync(stub, `
-    const { Readable } = require("node:stream");
-    require("node:https").request = (url, options, callback) => {
-      require("node:fs").appendFileSync(${JSON.stringify(posts)}, options.method + "\\n");
-      const req = new (require("node:events").EventEmitter)();
-      req.end = () => callback(Object.assign(Readable.from([Buffer.from(${JSON.stringify(JSON.stringify(response()))})]), {
-        statusCode: 200, complete: true, headers: { "content-type": "application/json" }
-      }));
-      return req;
-    };
-  `);
-  const run = (command, variables) => execFileSync(process.execPath, ["--require", stub, cli, command], {
-    env: { ...cleanEnv, ...variables }, stdio: "pipe", encoding: "utf8",
-  });
-  const bom = bytes => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bytes]);
-  const invalid = bytes => Buffer.concat([bytes, Buffer.from([0xff])]);
-  const space = bytes => Buffer.concat([bytes, Buffer.from(" ")]);
-  const live = { ...env, GITHUB_OUTPUT: path.join(dir, "outputs") };
-  const input = Buffer.from(JSON.stringify(context));
-  const inputFile = folder + "/input.json";
-  for (const bad of [bom(input), invalid(input), space(input), Buffer.from("{}")]) {
-    fs.writeFileSync(inputFile, bad);
-    assert.throws(() => run("live", live));
-    assert.equal(read(posts), "");
-    assert(!fs.existsSync(folder + "/attempt"));
+test("the old CLI has no live, patch or promotion path", () => {
+  for (const command of ["live", "promote", "preflight", "mock", "validate"]) {
+    assert.throws(() => execFileSync(process.execPath, [cli, command], { env: cleanEnv, stdio: "pipe" }), /retired/);
   }
-  fs.writeFileSync(inputFile, input);
-  const result = JSON.parse(run("live", live));
-  assert.equal(read(posts), "POST\n");
-  const proposalFile = folder + "/proposal.json";
-  const proposal = fs.readFileSync(proposalFile);
-  assert.equal(result.proposalDigest, sha256Buffer(proposal));
-  const validation = { ...config, GITHUB_ACTIONS: "true", GITHUB_SHA: revision, GITHUB_RUN_ID: "42",
-    REVIEWED_REVISION: revision, INPUT_DIGEST: request.digest, PROPOSAL_DIGEST: result.proposalDigest };
-  for (const bad of [bom(proposal), invalid(proposal), space(proposal)]) {
-    fs.writeFileSync(proposalFile, bad);
-    assert.throws(() => run("validate", validation));
-    assert(!fs.existsSync(folder + "/review"));
-  }
-  fs.writeFileSync(proposalFile, proposal);
-  const report = JSON.parse(run("validate", validation));
-  const approved = { ...config, INPUT_DIGEST: request.digest, REVIEWED_REVISION: revision,
-    APPROVE_PROPOSAL: result.proposalDigest, APPROVE_PATCH: report.patchSha256 };
-  const dest = folder + "/review/";
-  const patch = fs.readFileSync(dest + "changes.patch");
-  const original = fs.readFileSync(dest + "report.json");
-  assert.equal(sha256Buffer(patch), approved.APPROVE_PATCH);
-  assert.equal(read(dest + "proposal.json"), proposal.toString());
-  assert.equal(original.toString(), JSON.stringify(report));
-  const state = () => [
-    git("branch", "--show-current"), git("show-ref", "--heads"), git("rev-parse", "HEAD"),
-    git("ls-files", "--stage"), git("status", "--porcelain"),
-  ];
-  const before = state();
-  for (const [p, diff, summary] of [
-    [bom(proposal), bom(patch), original], [bom(proposal), patch, original], [proposal, bom(patch), original],
-    [invalid(proposal), patch, original], [proposal, invalid(patch), original], [proposal, space(patch), original],
-    [proposal, patch, bom(original)], [proposal, patch, invalid(original)], [proposal, patch, space(original)],
-    [proposal, patch, JSON.stringify({ ...report, runId: "99" })],
-    [proposal, patch, JSON.stringify({ ...report, status: "approved" })],
-    [proposal, patch, null], [null, patch, original], [proposal, null, original],
-  ]) {
-    for (const [file, bytes] of [["proposal.json", p], ["changes.patch", diff], ["report.json", summary]]) {
-      if (bytes === null) fs.unlinkSync(dest + file);
-      else fs.writeFileSync(dest + file, bytes);
-    }
-    assert.throws(() => run("promote", approved));
-    assert.deepEqual(state(), before);
-  }
-  fs.writeFileSync(dest + "changes.patch", patch);
-  run("promote", approved);
-  assert.equal(git("branch", "--show-current"), "knowledge-update/" + revision);
-  assert.equal(read(posts), "POST\n");
 });

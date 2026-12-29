@@ -1,0 +1,5 @@
+{
+  "commit": "03b278486a62dea730c9ae5e0cd308d8b49ec000",
+  "version": "1.17.0",
+  "section": "## [1.17.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.16.1...fdo-sdk-v1.17.0) (2026-12-29)\n\n\n### Features\n\n* **knowledge:** add approved live proposal workflow ([ff22900](https://github.com/anikitenko/fdo-sdk/commit/ff2290074fa59913b386cbe35709de22c1f74cc4))\n* **knowledge:** add bounded draft discovery workflow ([e050acf](https://github.com/anikitenko/fdo-sdk/commit/e050acf56569d22ed1eaafd59bc003e76980004a))\n* **knowledge:** document cleanup on legacy setup failure ([9f4189e](https://github.com/anikitenko/fdo-sdk/commit/9f4189e5dc44ac801a4f11c480cda83598acf2f9))\n* **knowledge:** document cleanup on legacy setup failure ([30d2979](https://github.com/anikitenko/fdo-sdk/commit/30d297939dde1f738909f7f2078404a92776ccf3))\n* publish a deterministic SDK knowledge contract ([99e4355](https://github.com/anikitenko/fdo-sdk/commit/99e4355bffb0f0d162ad39a94cf8f2e8e4203590))\n\n"
+}

@@ -1,0 +1,200 @@
+// This path is also loaded on a fresh runner without dependencies or SDK code.
+import assert from "node:assert/strict";
+import { domainInstructions, domainSchema } from "../lib/knowledge-domain.mjs";
+import { mergeDomains } from "../lib/knowledge-snapshot.mjs";
+import { cost, endpoint, hash, limits, meter, responseBody } from "./proposal-contract.mjs";
+
+const bounds = Object.freeze({
+  ...limits, requestBytes: 57344, candidateBytes: 24576,
+  inputTokens: 65536, outputTokens: 4096, ceilingMicroUsd: 1000000,
+  maxRequests: 128, runMs: 3600000, runCeilingMicroUsd: 25000000,
+});
+const framingTokens = 8192;
+
+function pricing({ MODE, MODEL, RATE, EXPIRES }, now) {
+  if (MODE === "mock") {
+    assert(!MODEL && !RATE && !EXPIRES);
+    return { mode: MODE, model: "offline", limits: bounds, inputNanoUsd: 0, outputNanoUsd: 0,
+      maxMicroUsd: 0, expires: null };
+  }
+  assert.equal(MODE, "live");
+  assert.match(MODEL, /^[a-z0-9][a-z0-9._-]{1,95}$/);
+  assert(!MODEL.startsWith("offline") && !/(^|[-_.])(auto|default|latest)([-_.]|$)/.test(MODEL));
+  assert.match(RATE, /^[1-9]\d{0,5},[1-9]\d{0,5},[1-9]\d{0,7}$/);
+  const [inputNanoUsd, outputNanoUsd, maxMicroUsd] = RATE.split(",").map(Number);
+  assert(maxMicroUsd <= bounds.runCeilingMicroUsd);
+  assert.match(EXPIRES, /^\d{10}$/);
+  const expires = Number(EXPIRES);
+  assert(expires * 1000 > now && expires * 1000 <= now + 86400000);
+  return { mode: MODE, model: MODEL, limits: bounds, inputNanoUsd, outputNanoUsd, maxMicroUsd, expires };
+}
+
+export function makePlan(inputs, env, now = Date.now(), depth = 0) {
+  assert(depth <= 4, "Checkpoint chain too deep");
+  const { REVIEWED_REVISION: revision, GITHUB_RUN_ID: runId, GENERATION: mode } = env;
+  assert.match(revision, /^[a-f0-9]{40}$/);
+  assert.match(runId, /^[1-9]\d{0,19}$/);
+  assert(mode === "full" || mode === "incremental");
+  const { sourceSha256, contractSha256, previousSha256, packets } = inputs;
+  for (const id of [sourceSha256, contractSha256, previousSha256]) assert.match(id, /^[a-f0-9]{64}$/);
+  assert(packets.length > 0, "No affected domains. Skip generation or select full for removals.");
+  assert(packets.length <= bounds.maxRequests);
+  assert.equal(new Set(packets.map(p => p.domain)).size, packets.length);
+  const profile = pricing(env, now);
+  const resume = inputs.checkpoint ? auditCheckpoint(inputs, env, profile, depth) : null;
+  if (!resume) assert(!env.SOURCE_RUN && !env.APPROVE_DIGEST, "Missing approved checkpoint");
+  const offset = resume ? resume.reused + resume.blocked.length : 0;
+  const totals = { requests: packets.length - offset, inputTokens: 0, outputTokens: 0, boundMicroUsd: 0 };
+  const requests = [];
+  const manifest = packets.map((packet, index) => {
+    const { domain, digest } = packet;
+    assert.match(digest, /^[a-f0-9]{64}$/);
+    const body = responseBody(profile, packet, domainInstructions, "sdk_domain_v3", domainSchema(packet));
+    const bytes = Buffer.byteLength(JSON.stringify(body));
+    assert(bytes <= bounds.requestBytes, "Domain request exceeds byte limit");
+    const inputTokens = bytes + framingTokens;
+    const outputTokens = bounds.outputTokens;
+    const requestSha256 = hash(body);
+    const previous = index < offset ? resume.plan.packets[index] : null;
+    if (previous) assert(previous.requestSha256 === requestSha256, "Stale checkpoint request");
+    const boundMicroUsd = previous?.boundMicroUsd ?? cost(profile, { input_tokens: inputTokens, output_tokens: outputTokens });
+    assert(boundMicroUsd <= bounds.ceilingMicroUsd, "Domain exceeds cost limit");
+    if (index >= offset) {
+      totals.inputTokens += inputTokens;
+      totals.outputTokens += outputTokens;
+      totals.boundMicroUsd += boundMicroUsd;
+    }
+    requests.push({ domain, digest, body });
+    const disposition = index >= offset ? "request" : index < resume.reused ? "reused" : "blocked";
+    return { domain, digest, disposition, requestSha256, bytes, inputTokens, outputTokens, boundMicroUsd };
+  });
+  assert(totals.boundMicroUsd <= profile.maxMicroUsd, "Run exceeds approved ceiling");
+  const plan = { version: "factory-v2", revision, runId, mode, profile, endpoint,
+    sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume };
+  return { plan, requests };
+}
+
+// Use the tighter domain estimate for both online metering and offline replay.
+export function requestProfile(plan, index) {
+  if (plan.resume && index < plan.resume.reused) return requestProfile(plan.resume.plan, index);
+  const { profile } = plan;
+  const { boundMicroUsd, inputTokens } = plan.packets[index];
+  return { ...profile, boundMicroUsd, limits: { ...profile.limits, inputTokens } };
+}
+
+export const maxCheckpointBytes = 5 * 1024 * 1024;
+
+// Missing responses outside the completed prefix are expected until final review.
+// All knowable collisions, citations and typed claims still have to pass now.
+export function verifyPrefix(inputs, responses) {
+  const { rejected } = mergeDomains(inputs, responses);
+  const domains = new Set(responses.map(r => r.domain));
+  const failure = rejected.find(r => domains.has(r.domain));
+  if (failure) {
+    const category = ["duplicate", "contradict", "unresolved", "unsupported", "evidence", "deprecated"]
+      .find(word => failure.reason.includes(word));
+    throw Object.assign(Error("invalid-domain-claim"), { reason: category ?? "invalid-domain-claim" });
+  }
+}
+
+export function account(plan, entries) {
+  const live = plan.profile.mode === "live";
+  const start = plan.resume?.reused ?? 0;
+  const attempted = live ? plan.packets.slice(start, start + entries.length) : [];
+  const sum = (rows, key) => rows.reduce((n, row) => n + (row[key] ?? 0), 0);
+  const usage = entries.flatMap(e => e.usage ? [e.usage] : []);
+  const uncertain = attempted.filter((_, i) => entries[i].estimatedMicroUsd === null);
+  const reservedMicroUsd = sum(attempted, "boundMicroUsd");
+  return {
+    attempts: attempted.length, reported: usage.length, unknownCost: uncertain.length,
+    inputTokens: sum(usage, "input_tokens"), outputTokens: sum(usage, "output_tokens"),
+    estimatedMicroUsd: sum(entries, "estimatedMicroUsd"),
+    reservedMicroUsd, reservedInputTokens: sum(attempted, "inputTokens"),
+    reservedOutputTokens: sum(attempted, "outputTokens"),
+    uncertainMicroUsd: sum(uncertain, "boundMicroUsd"),
+    unattemptedMicroUsd: plan.totals.boundMicroUsd - reservedMicroUsd,
+  };
+}
+
+export function ledgerFor(plan, entries, status, failure) {
+  const { runId, revision, sourceSha256, contractSha256, mode, profile, totals, packets } = plan;
+  const offset = (plan.resume?.reused ?? 0) + entries.length;
+  return { runId, revision, digest: hash(plan), sourceSha256, contractSha256, mode, model: profile.model,
+    status, planned: totals, entries, pending: packets.slice(offset).map(p => p.domain),
+    accounting: account(plan, entries), ...(failure ? { failure } : {}) };
+}
+
+// No response payloads are duplicated in a continuation plan. Reconstruct its
+// exact checkpoint from the immutable report and the shared response prefix.
+export function replayPlan(inputs, plan, responses, depth = 0) {
+  const { profile, revision, runId, mode, resume } = plan;
+  const live = profile.mode === "live";
+  const env = { REVIEWED_REVISION: revision, GITHUB_RUN_ID: runId, GENERATION: mode, MODE: profile.mode };
+  if (live) Object.assign(env, { MODEL: profile.model, EXPIRES: String(profile.expires),
+    RATE: [profile.inputNanoUsd, profile.outputNanoUsd, profile.maxMicroUsd].join(",") });
+  let checkpoint;
+  if (resume) {
+    assert(!resume.blocked.length);
+    env.SOURCE_RUN = resume.plan.runId;
+    env.APPROVE_DIGEST = resume.checkpointSha256;
+    checkpoint = { version: "checkpoint-v1", plan: resume.plan, ledger: resume.ledger,
+      responses: responses.slice(0, resume.reused) };
+  }
+  // Spending deadlines do not expire offline replay.
+  const rebuilt = makePlan({ ...inputs, checkpoint }, env, live ? profile.expires * 1000 - 1 : 0, depth);
+  assert.deepEqual(rebuilt.plan, plan);
+  return rebuilt;
+}
+
+function auditCheckpoint(inputs, env, profile, depth) {
+  const { checkpoint } = inputs;
+  const { plan, responses, ledger } = checkpoint;
+  assert(Buffer.byteLength(JSON.stringify(checkpoint)) <= maxCheckpointBytes);
+  assert(hash(checkpoint) === env.APPROVE_DIGEST && plan.runId === env.SOURCE_RUN);
+  assert.deepEqual(checkpoint, { version: "checkpoint-v1", plan, ledger, responses });
+  assert(plan.profile.mode === "live" && profile.mode === "live" && profile.model === plan.profile.model);
+  assert(plan.revision === env.REVIEWED_REVISION && plan.mode === env.GENERATION);
+  const rebuilt = replayPlan(inputs, plan, responses, depth + 1);
+  for (let prior = plan; prior; prior = prior.resume?.plan) assert(prior.runId !== env.GITHUB_RUN_ID);
+  const start = plan.resume?.reused ?? 0;
+  const { entries, failure } = ledger;
+  assert(Array.isArray(entries) && entries.length <= plan.totals.requests);
+  assert(Array.isArray(responses) && responses.length >= start && responses.length <= plan.packets.length);
+  const completed = responses.length - start;
+  assert(completed === entries.length || completed + 1 === entries.length);
+  if (failure) {
+    assert.deepEqual(Object.keys(failure).sort(), ["domain", "reason"]);
+    assert(plan.packets.some(p => p.domain === failure.domain));
+    assert.match(failure.reason, /^[a-zA-Z -]{1,64}$/);
+  }
+  const blocked = [];
+  for (const [i, entry] of entries.entries()) {
+    const index = start + i;
+    const { domain, requestSha256, digest } = plan.packets[index];
+    if (i === completed) {
+      // No receipt means no replay, even on a 429 or a connection error.
+      assert(["attempted", "transport-error", "rejected-response", "timeout", "stopped"].includes(entry.status));
+      assert.deepEqual(entry, { domain, requestSha256, status: entry.status,
+        usage: entry.usage, estimatedMicroUsd: entry.estimatedMicroUsd });
+      if (entry.usage !== null) {
+        const { input_tokens, output_tokens, total_tokens } = entry.usage;
+        assert.deepEqual(entry.usage, { input_tokens, output_tokens, total_tokens });
+        assert([input_tokens, output_tokens, total_tokens].every(n => Number.isSafeInteger(n) && n >= 0));
+        assert(input_tokens + output_tokens === total_tokens);
+      }
+      if (entry.estimatedMicroUsd !== null) assert.deepEqual(meter(requestProfile(plan, index), entry.usage),
+        { usage: entry.usage, estimatedMicroUsd: entry.estimatedMicroUsd });
+      blocked.push(domain);
+      continue;
+    }
+    const { candidate, usage } = responses[index];
+    assert(Buffer.byteLength(JSON.stringify(candidate)) <= plan.profile.limits.candidateBytes);
+    const billed = meter(requestProfile(plan, index), usage);
+    assert.deepEqual(responses[index], { domain, digest, candidate, ...billed });
+    assert.deepEqual(entry, { domain, requestSha256, status: "received", ...billed, candidateSha256: hash(candidate) });
+    assert(hash(rebuilt.requests[index].body) === requestSha256);
+  }
+  assert.deepEqual(ledger, ledgerFor(plan, entries, "incomplete", failure));
+  verifyPrefix(inputs, responses);
+  return { checkpointSha256: env.APPROVE_DIGEST, plan, ledger, reused: responses.length, blocked };
+}

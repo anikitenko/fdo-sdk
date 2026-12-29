@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import fs from "node:fs";
-import { ts } from "ts-morph";
+import { Project, ts } from "ts-morph";
 import { regularFile } from "./package-path.mjs";
 
 const declarations = new Map([
@@ -26,6 +26,20 @@ function publicMembers(node) {
 
 const shapes = members => members.map(m => JSON.stringify([m.name, m.kind, m.static, m.optional])).sort();
 
+// Resolve aliases from the actual entrypoint graph. A same-named declaration
+// elsewhere in the tree cannot establish an export's identity.
+export function declarationProject(root, pkg, paths = {}) {
+  const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
+    noLib: true, types: [], moduleResolution: ts.ModuleResolutionKind.NodeJs,
+    baseUrl: "/", paths,
+  } });
+  for (const file of pkg.files.filter(f => /^dist\/@types\/.*\.d\.ts$/.test(f)).sort()) {
+    const source = project.createSourceFile(file, fs.readFileSync(regularFile(root, file), "utf8"));
+    assert.equal(source.compilerNode.parseDiagnostics.length, 0, file);
+  }
+  return project;
+}
+
 // Trusted builds only. The runtime is measured separately from both manifests.
 // Read declarations directly to avoid trusting a second copy of generator data.
 export function verifySdkIdentity(root, api) {
@@ -37,7 +51,10 @@ export function verifySdkIdentity(root, api) {
     runtimes.set(key, load(absolute));
   }
   assert.equal(api.package.sdkApiVersion, runtimes.get(".").FDO_SDK.API_VERSION, "Runtime SDK API version mismatch");
-  const sources = new Map();
+  const pkg = JSON.parse(fs.readFileSync(regularFile(root, "package.json")));
+  const project = declarationProject(root, pkg);
+  const exports = new Map(api.entrypoints.map(e => [e.exportKey,
+    project.getSourceFileOrThrow(pkg.exports[e.exportKey].types).getExportedDeclarations()]));
   const members = new Map();
   for (const s of api.symbols) {
     const runtime = runtimes.get(s.exportKey);
@@ -45,14 +62,9 @@ export function verifySdkIdentity(root, api) {
     assert.equal(s.entrypoint, api.package.name + s.exportKey.slice(1), s.id);
     const file = s.declarationPath;
     assert(file.startsWith("dist/@types/") && file.endsWith(".d.ts"), file);
-    if (!sources.has(file)) {
-      const text = fs.readFileSync(regularFile(root, file), "utf8");
-      const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-      assert.equal(source.parseDiagnostics.length, 0, file);
-      sources.set(file, source.statements.flatMap(n => ts.isVariableStatement(n) ? [...n.declarationList.declarations] : [n]));
-    }
-    const nodes = sources.get(file).filter(n => n.name?.text === s.name);
-    assert(nodes.length && nodes.every(n => n.kind === nodes[0].kind), s.id);
+    const nodes = (exports.get(s.exportKey)?.get(s.name) ?? []).map(n => n.compilerNode);
+    assert(nodes.length && nodes.every(n => n.kind === nodes[0].kind && n.getSourceFile().fileName === "/" + file),
+      "Invalid declaration identity " + s.id);
     const node = nodes[0];
     assert.deepEqual([s.kind, s.importKind], declarations.get(node.kind), "Declaration kind mismatch " + s.id);
     assert.equal(Object.hasOwn(runtime, s.name), s.importKind !== "type-only", "Runtime export mismatch " + s.id);

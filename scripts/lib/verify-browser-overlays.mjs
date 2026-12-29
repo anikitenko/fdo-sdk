@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 /** CDP over pipes avoids ports, browser packages and access to a user's Chrome profile. */
-export async function verifyBrowserOverlays(markup, onLoad, componentChecks) {
+export async function withBrowser(run) {
     const candidates = [process.env.FDO_CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
     const executable = candidates.find(file => file && fs.existsSync(file));
     if (!executable) throw Error('Real-browser release gate requires Chrome/Chromium. Set FDO_CHROME_PATH.');
@@ -82,6 +82,20 @@ export async function verifyBrowserOverlays(markup, onLoad, componentChecks) {
             await settle();
         };
         await evaluate(`new Promise(resolve => { if (document.readyState === 'complete') resolve(); else window.addEventListener('load', resolve, {once: true}); })`);
+        return await run({ evaluate, check, accessible, click, key, settle, send, sessionId }, () => checks);
+    } finally {
+        if (chrome.exitCode === null && chrome.signalCode === null) {
+            try { await send('Browser.close'); } catch { chrome.kill(); }
+        }
+        await new Promise(resolve => { if (chrome.exitCode !== null || chrome.signalCode !== null) resolve(); else chrome.once('exit', resolve); });
+        for (const stream of chrome.stdio) stream?.destroy?.();
+        fs.rmSync(profile, { recursive: true, force: true });
+    }
+}
+
+export async function verifyBrowserOverlays(markup, onLoad, componentChecks) {
+    return withBrowser(async (browser, checks) => {
+        const { evaluate, check, accessible, click, key } = browser;
         await evaluate(`document.body.innerHTML = ${JSON.stringify(markup)}; window.__diagnostics = []; console.error = (...args) => window.__diagnostics.push(args.map(String).join(" ")); window.__backendCalls = 0; window.createBackendReq = () => { window.__backendCalls++; throw Error('Backend calls forbidden in this fixture'); };`);
         await evaluate(onLoad);
         await evaluate(onLoad); // Reinitialization must remove its previous setup and action listeners.
@@ -129,18 +143,11 @@ export async function verifyBrowserOverlays(markup, onLoad, componentChecks) {
         await check(`!document.getElementById('native-dialog').open && window[Symbol.for('fdo.renderOnLoad.cleanup')].size === 0`, 'page teardown closes native modal and removes lifecycle');
         await check('window.__diagnostics.length === 0', 'no lifecycle or asynchronous browser errors');
         await check('window.__backendCalls === 0', 'composition and frontend overlays never call backend');
-        console.log(`Chrome: ${checks} overlay checks passed.`);
+        console.log(`Chrome: ${checks()} overlay checks passed.`);
         if (componentChecks) {
-            const previousChecks = checks;
-            await componentChecks({ evaluate, check, accessible, click, key, settle, send, sessionId });
-            console.log(`Chrome: ${checks - previousChecks} SDK component checks passed (${checks} total).`);
+            const previousChecks = checks();
+            await componentChecks(browser);
+            console.log(`Chrome: ${checks() - previousChecks} SDK component checks passed (${checks()} total).`);
         }
-    } finally {
-        if (chrome.exitCode === null && chrome.signalCode === null) {
-            try { await send('Browser.close'); } catch { chrome.kill(); }
-        }
-        await new Promise(resolve => { if (chrome.exitCode !== null || chrome.signalCode !== null) resolve(); else chrome.once('exit', resolve); });
-        for (const stream of chrome.stdio) stream?.destroy?.();
-        fs.rmSync(profile, { recursive: true, force: true });
-    }
+    });
 }
