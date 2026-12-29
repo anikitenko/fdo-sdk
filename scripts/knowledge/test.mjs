@@ -37,9 +37,24 @@ test("narrow persistence queries retain grants, configuration and the barrier", 
   assert.deepEqual(find(bundle.grammar, "grants").grants, ["storage", "storage.json"]);
 });
 
+test("legacy setup failures retrieve the frontend recommendation with ordinary teardown", () => {
+  const matches = matchConcepts(bundle, "How do I handle a legacy setup failure?");
+  assert.deepEqual(matches.map(c => c.id), ["frontend"]);
+  const id = "legacy-setup-cleanup";
+  assert(matches[0].ruleIds.includes(id) && matches[0].ruleIds.includes("teardown"));
+  const rule = find(bundle.grammar, id);
+  assert.equal(rule.relation, "should");
+  assert.match(rule.text, /legacy examples using defineExampleSetup/);
+  for (const query of ["setup failure", "legacy plugin", "cleanup", "legacy backend setup"])
+    assert.deepEqual(matchConcepts(bundle, query), []);
+});
+
 test("published schema rejects incompatible, unsafe and malformed data", () => {
   for (const mutate of [
     b => { b.grammar[0].text = " "; },
+    b => { find(b.grammar, "legacy-setup-cleanup").relation = "must"; },
+    b => { find(b.grammar, "legacy-setup-cleanup").evidence.pop(); },
+    b => { find(b.concepts, "frontend").ruleIds.splice(2, 1); },
     b => { find(b.grammar, "root").relation = "forbid"; },
     b => { find(b.grammar, "flush").subject = "sym:.:FDOInterface#init"; },
     b => { find(b.grammar, "retry").when = "always"; },
@@ -98,7 +113,8 @@ test("exact replay rejects changed evidence, manifest bytes, examples and schema
     fs.cpSync(file, path.join(root, file), { recursive: true });
   verifyKnowledge(root);
   for (const file of ["docs/SAFE_PLUGIN_AUTHORING.md", "dist/authoring-api.json",
-    "dist/@types/index.d.ts", "dist/knowledge.schema.json", "examples/fixtures/minimal-plugin.fixture.ts"]) {
+    "dist/@types/index.d.ts", "dist/knowledge.schema.json", "examples/fixtures/minimal-plugin.fixture.ts",
+    "examples/shared/frontend-lifecycle.ts"]) {
     const filename = path.join(root, file);
     const before = fs.readFileSync(filename);
     fs.appendFileSync(filename, " ");

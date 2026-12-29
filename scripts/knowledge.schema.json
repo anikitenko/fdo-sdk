@@ -23,8 +23,8 @@
     },
     "sources": {
       "type": "array",
-      "minItems": 24,
-      "maxItems": 24,
+      "minItems": 26,
+      "maxItems": 26,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -44,8 +44,8 @@
     },
     "grammar": {
       "type": "array",
-      "minItems": 21,
-      "maxItems": 21,
+      "minItems": 22,
+      "maxItems": 22,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -66,6 +66,17 @@
         },
         "else": {"properties": {"grants": false}},
         "allOf": [
+          {
+            "if": {"properties": {"id": {"const": "legacy-setup-cleanup"}}},
+            "then": {
+              "properties": {
+                "subject": {"const": "sym:.:defineRenderOnLoadActions"},
+                "relation": {"const": "should"},
+                "when": {"const": "always"},
+                "evidence": {"const": ["legacySetup", "legacyRollback"]}
+              }
+            }
+          },
           {
             "if": {"properties": {"id": {"const": "store-phase"}}},
             "then": {
@@ -187,7 +198,7 @@
             "if": {"properties": {"id": {"const": "frontend"}}},
             "then": {
               "properties": {
-                "ruleIds": {"const": ["self-contained", "teardown", "duplicate", "late-response", "safe-text"]},
+                "ruleIds": {"const": ["self-contained", "teardown", "legacy-setup-cleanup", "duplicate", "late-response", "safe-text"]},
                 "recipeIds": {"const": ["setup"]}
               }
             }
@@ -248,6 +259,8 @@
         "hostDeclaration",
         "init",
         "initializer",
+        "legacyRollback",
+        "legacySetup",
         "memory",
         "metadata",
         "preview",
@@ -271,6 +284,7 @@
         "grants",
         "host-message",
         "late-response",
+        "legacy-setup-cleanup",
         "metadata",
         "null-result",
         "preview",

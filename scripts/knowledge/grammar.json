@@ -95,6 +95,14 @@
     "initializer": [
       "src/utils/renderOnLoad.ts",
       "line:const result = __fdoSetup()"
+    ],
+    "legacySetup": [
+      "examples/shared/frontend-lifecycle.ts",
+      "line:export function defineExampleSetup(source: string, lifecycleKey: string)"
+    ],
+    "legacyRollback": [
+      "examples/shared/frontend-lifecycle.ts",
+      "line:} catch (error) { dispose(); throw error; }"
     ]
   },
   "grammar": [
@@ -161,6 +169,17 @@
       "evidence": [
         "teardown",
         "initializer"
+      ]
+    },
+    {
+      "id": "legacy-setup-cleanup",
+      "subject": "sym:.:defineRenderOnLoadActions",
+      "relation": "should",
+      "when": "always",
+      "text": "In legacy examples using defineExampleSetup, use its listen and timeout helpers. Register other cleanup with its onDispose as each resource is acquired. If setup throws synchronously before it can return cleanup, the helper invokes registered callbacks once, even if disposal repeats.",
+      "evidence": [
+        "legacySetup",
+        "legacyRollback"
       ]
     },
     {
@@ -407,6 +426,7 @@
       "ruleIds": [
         "self-contained",
         "teardown",
+        "legacy-setup-cleanup",
         "duplicate",
         "late-response",
         "safe-text"
@@ -427,6 +447,7 @@
         "pending action",
         "duplicate submission",
         "iframe setup",
+        "legacy setup",
         "ui rendering"
       ]
     },
