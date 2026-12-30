@@ -14,6 +14,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.0](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.16.1...fdo-sdk-v1.17.0) (2026-12-30)
+
+
+### Features
+
+* **knowledge:** add approved live proposal workflow ([ff22900](https://github.com/anikitenko/fdo-sdk/commit/ff2290074fa59913b386cbe35709de22c1f74cc4))
+* **knowledge:** add bounded draft discovery workflow ([e050acf](https://github.com/anikitenko/fdo-sdk/commit/e050acf56569d22ed1eaafd59bc003e76980004a))
+* **knowledge:** add claim-based collection and local qualification ([#114](https://github.com/anikitenko/fdo-sdk/issues/114)) ([1d4b11c](https://github.com/anikitenko/fdo-sdk/commit/1d4b11c71a3cacb85d462edc2ba01baaf86c0c92))
+* **knowledge:** add cumulative claim review workflow ([#115](https://github.com/anikitenko/fdo-sdk/issues/115)) ([60a0449](https://github.com/anikitenko/fdo-sdk/commit/60a04493a8245691aaedad25e986c53ac57dbc4d))
+* **knowledge:** add isolated single-domain diagnostics ([#111](https://github.com/anikitenko/fdo-sdk/issues/111)) ([e899933](https://github.com/anikitenko/fdo-sdk/commit/e899933cbf3e98db44181b545887acef4a036758))
+* **knowledge:** capture encrypted debug traces ([#113](https://github.com/anikitenko/fdo-sdk/issues/113)) ([8c0ad4e](https://github.com/anikitenko/fdo-sdk/commit/8c0ad4e7ea092fd8c60aadedcb7125030c4eed15))
+* **knowledge:** document cleanup on legacy setup failure ([9f4189e](https://github.com/anikitenko/fdo-sdk/commit/9f4189e5dc44ac801a4f11c480cda83598acf2f9))
+* **knowledge:** document cleanup on legacy setup failure ([30d2979](https://github.com/anikitenko/fdo-sdk/commit/30d297939dde1f738909f7f2078404a92776ccf3))
+* **knowledge:** enforce release readiness and validate installed gui… ([#109](https://github.com/anikitenko/fdo-sdk/issues/109)) ([5ebd133](https://github.com/anikitenko/fdo-sdk/commit/5ebd133ef5cfa00124a0ed44a8b59846385c7066))
+* **knowledge:** quarantine invalid claims and continue collection ([#112](https://github.com/anikitenko/fdo-sdk/issues/112)) ([6bf87e6](https://github.com/anikitenko/fdo-sdk/commit/6bf87e687a2626eb782f06bb51c6d1126fe8876b))
+* **knowledge:** quarantine semantic claim conflicts ([#110](https://github.com/anikitenko/fdo-sdk/issues/110)) ([2012744](https://github.com/anikitenko/fdo-sdk/commit/2012744e41abb3b21a177682621b66b631362247))
+* publish a deterministic SDK knowledge contract ([99e4355](https://github.com/anikitenko/fdo-sdk/commit/99e4355bffb0f0d162ad39a94cf8f2e8e4203590))
+
+
+### Bug Fixes
+
+* **knowledge:** validate opaque reasoning envelopes ([#117](https://github.com/anikitenko/fdo-sdk/issues/117)) ([c772a55](https://github.com/anikitenko/fdo-sdk/commit/c772a55f54eb3e831504d0d59321f6672168d748))
+
 ## [1.16.1](https://github.com/anikitenko/fdo-sdk/compare/fdo-sdk-v1.16.0...fdo-sdk-v1.16.1) (2026-12-25)
 
 
