@@ -4,7 +4,8 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { hash, limits } from "./proposal-contract.mjs";
-import { collectApproved, sendApproved } from "./proposal-transport.mjs";
+import { collectApproved, parseProvider, sendApproved } from "./proposal-transport.mjs";
+import { Probe } from "./factory-debug.mjs";
 
 const revision = "c".repeat(40);
 const repo = "anikitenko/fdo-sdk";
@@ -35,6 +36,59 @@ function stream(raw, complete = true) {
     return req;
   };
 }
+
+// Synthetic shape of run 52711984462. No provider bytes belong in fixtures.
+const profile = { ...request.profile, reasoning: "medium" };
+function withReasoning(fields) {
+  const response = JSON.parse(envelope("{}"));
+  response.reasoning = { effort: profile.reasoning };
+  response.output.unshift({ type: "reasoning", id: "rs_fixture", summary: [], ...fields });
+  return response;
+}
+const parse = (response, probe) => parseProvider(Buffer.from(JSON.stringify(response)), profile, null, probe);
+
+test("opaque reasoning metadata never changes final text or metered usage", () => {
+  for (const fields of [
+    {}, { content: null, encrypted_content: null }, { content: [] },
+    { encrypted_content: "opaque-fixture" },
+    { content: [], encrypted_content: "opaque-fixture" },
+    { status: "completed", content: [], encrypted_content: "opaque-fixture" },
+  ]) assert.deepEqual(parse(withReasoning(fields)), { text: "{}", ...billed });
+});
+
+test("invalid reasoning fails closed with a distinct, content-free diagnostic after metering", () => {
+  for (const fields of [
+    { content: [{ type: "reasoning_text", text: "private" }] }, { content: {} }, { content: "" },
+    { summary: [{ text: "private" }] }, { summary: false }, { status: "in_progress" },
+    { encrypted_content: {} }, { encrypted_content: [] }, { encrypted_content: 42 },
+    { encrypted_content: "" }, { encrypted_content: " " }, { id: {} }, { extra: "private" },
+  ]) {
+    const probe = new Probe();
+    assert.throws(() => parse(withReasoning({ content: [], encrypted_content: "opaque-fixture", ...fields }), probe),
+      { message: "rejected-response", reason: "invalid-reasoning-envelope", billing: billed });
+    assert.equal(probe.data.failure.predicate, "output.reasoning");
+    assert.equal(probe.data.failure.path, "/output/0");
+    assert.doesNotMatch(JSON.stringify(probe.data.failure), /private|opaque-fixture/);
+  }
+});
+
+test("an opaque prefix still requires exactly one completed assistant output", () => {
+  for (const mutate of [
+    r => r.output.pop(), r => r.output.push(r.output[1]), r => r.output.unshift(r.output[0]),
+    r => r.output.push({ type: "function_call" }), r => r.output[1].type = "function_call",
+    r => r.output[1].role = "tool", r => r.output[1].content.push({ type: "refusal" }),
+    r => r.output[1].content = [{ type: "refusal" }], r => r.output[1].status = "incomplete",
+    r => r.status = "incomplete", r => r.incomplete_details = { reason: "max_output_tokens" },
+  ]) {
+    const response = withReasoning({ content: [], encrypted_content: "opaque-fixture" });
+    mutate(response);
+    assert.throws(() => parse(response), { message: "rejected-response", reason: "refusal-or-incomplete", billing: billed });
+  }
+  const disabled = withReasoning({ content: [], encrypted_content: "opaque-fixture" });
+  disabled.reasoning.effort = "none";
+  assert.throws(() => parseProvider(Buffer.from(JSON.stringify(disabled)), { ...profile, reasoning: "none" }),
+    /rejected-response/);
+});
 
 test("completed receipts preserve exact accounting independently of candidate syntax", async () => {
   for (const text of ["", "{", '{"x":1,"x":2}', '{"n":"{ } \\"key\\": 1"}', "x".repeat(limits.candidateBytes)]) {

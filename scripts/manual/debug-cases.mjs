@@ -23,6 +23,32 @@ function decrypt(directory) {
   return target;
 }
 const read = (dir, name) => JSON.parse(fs.readFileSync(path.join(dir, name + ".json")));
+
+test("opaque reasoning stays out of public artifacts and malformed prefixes stop with known billing", async t => {
+  const sol = { ...debug, CLAIM_CONTRACT: "claim-v2", MODEL: "gpt-6.2-sol",
+    REASONING: "medium", RATE: "5000,10000,2000000" };
+  const logs = [];
+  t.mock.method(console, "log", line => logs.push(line));
+  for (const malformed of [false, true]) {
+    const run = fixture(t, { mutate(response) {
+      response.reasoning = { effort: "medium" };
+      response.output.unshift({ type: "reasoning", summary: [], encrypted_content: "opaque-fixture",
+        content: malformed ? [{ type: "reasoning_text", text: "visible-fixture" }] : [] });
+    } });
+    const result = run.run(approved(one, sol), one);
+    if (malformed) await assert.rejects(result, /rejected-response/);
+    else assert.doesNotMatch(JSON.stringify(await result), /opaque-fixture|encrypted_content/);
+    const ledger = read(run.directory, "ledger");
+    assert.equal(ledger.entries[0].estimatedMicroUsd, 11000);
+    assert.equal(ledger.failure?.reason, malformed ? "invalid-reasoning-envelope" : undefined);
+    const replay = JSON.parse(cli("replay", decrypt(run.directory)));
+    assert.equal(replay.decision, malformed ? "stop-invalid-reasoning-envelope" : "plan-complete");
+    assert.equal(replay.predicate, malformed ? "output.reasoning" : null);
+    assert.doesNotMatch(JSON.stringify([logs, replay, ledger, read(run.directory, "checkpoint")]),
+      /opaque-fixture|visible-fixture|encrypted_content/);
+  }
+});
+
 function unsupported(d) {
   const item = d.output[0].content[0];
   const candidate = JSON.parse(item.text);
