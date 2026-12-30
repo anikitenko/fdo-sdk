@@ -5,8 +5,8 @@ import { inventory } from "../lib/knowledge-inventory.mjs";
 import { changes, fingerprint, mergeDomains, seal, selectPackets, verifyDependencies, verifySource } from "../lib/knowledge-snapshot.mjs";
 import { decisionsFor, decisionHash, qualityOf } from "../lib/knowledge-quality.mjs";
 import { readSource } from "../lib/knowledge.mjs";
-import { parentOf, projectRows, resolved } from "./factory-repair.mjs";
-import { contract } from "../lib/knowledge-claims.mjs";
+import { origin, parentOf, projectRows, projectSet, resolved } from "./factory-repair.mjs";
+import { accumulationContract, contract } from "../lib/knowledge-claims.mjs";
 
 function select(facts, source, mode) {
   const { sourceSha256, contractSha256 } = facts;
@@ -20,14 +20,42 @@ export function generationInputs(mode) {
   return select(inventory(), readSource(), mode);
 }
 
-function origin(plan) {
-  const { revision, runId, profile: { model } } = plan;
-  return { revision, runId, model, planSha256: fingerprint(plan) };
+function reviewCollection(facts, previous, selected, plan, responses) {
+  const retained = selected.retained?.domains ?? [];
+  const { domains, units, receipts } = projectSet(facts, plan, responses, retained);
+  const identity = ({ domain, digest }) => ({ domain, digest });
+  assert.deepEqual(domains.map(identity), selected.packets.map(identity), "Partial or stale collection");
+  const verified = new Set(units.filter(u => u.disposition === "verified").map(u => u.receiptSha256));
+  const excluded = [];
+  for (const row of domains) {
+    const proofs = receipts.filter(r => r.domain === row.domain);
+    if (row.quarantine) excluded.push(proofs[0]);
+    else row.origin = (proofs.find(p => verified.has(p.receiptSha256)) ?? proofs[0]).origin;
+  }
+  const requested = new Set(plan.packets.map(p => p.domain));
+  const report = reportFor(facts, previous, [...retained, ...domains], excluded, requested, responses.length, true, units);
+  if (retained.length) {
+    report.retainedSource = { sourceSha256: fingerprint(previous),
+      reviewSha256: previous.reviewSha256 ?? previous.approval.decisionsSha256 };
+    const inherited = [previous.claimReview?.receipts, previous.claimReview?.retainedSource?.receipts]
+      .flatMap(rows => rows ?? []).filter(r => retained.some(d => d.domain === r.domain));
+    if (inherited.length) report.retainedSource.receipts = inherited;
+  }
+  // In an independent refresh of approved source, changed SDK packets
+  // invalidate old proofs. Omissions from still-current packets require a
+  // separate reviewed decision. Repair of a candidate cannot opt into this.
+  const { removed, changed, stale } = report.changes;
+  const superseded = [...removed, ...changed.map(c => c.previous)]
+    .filter(r => !stale.some(s => s.id === r.id && s.kind === r.kind))
+    .map(({ id, kind, domain, digest, sha256 }) => ({ id, kind, domain, digest, sha256 }));
+  if (superseded.length) report.superseded = superseded;
+  return { ...report, contract: accumulationContract, receipts };
 }
 
 export function reviewSnapshot(facts, previous, plan, responses) {
   const selected = select(facts, previous, plan.mode);
   for (const field of ["sourceSha256", "contractSha256", "previousSha256"]) assert.equal(plan[field], selected[field]);
+  if (plan.version === "factory-v6") return reviewCollection(facts, previous, selected, plan, responses);
   const identity = ({ domain, digest }) => ({ domain, digest });
   const parent = parentOf(plan);
   const current = resolved(plan, responses);
@@ -89,11 +117,16 @@ export function review(plan, responses) {
 }
 
 export function acceptanceDecision(artifact, approved = false) {
-  const { preview, coverage, units } = artifact.report;
+  const { preview, coverage, units, receipts } = artifact.report;
   const exclusions = coverage.excluded.map(row => ({ ...row, decision: approved ? "exclude" : "pending" }));
-  const claimReview = units && { contract, ...(artifact.derivation && { derivation: artifact.derivation }),
+  const claimReview = units && { contract: artifact.report.contract, ...(receipts && { receipts }),
+    ...(artifact.derivation && { derivation: artifact.derivation }),
     ...(artifact.report.retainedSource && { retainedSource: artifact.report.retainedSource }),
+    ...(artifact.report.superseded && { superseded: artifact.report.superseded.map(r =>
+      ({ ...r, decision: approved ? "supersede" : "pending" })) }),
     units: units.map(u => ({ id: u.id, unitSha256: fingerprint(u),
+      ...(receipts && { receiptSha256: u.receiptSha256,
+        ...(u.disposition === "verified" && u.projectedId && { projectedId: u.projectedId }) }),
       decision: !approved ? "pending" : u.disposition === "verified" ? "accept" : "exclude" })) };
   return { candidateSha256: fingerprint(artifact), decisions: decisionsFor(preview, approved ? "accept" : "pending"),
     ...(exclusions.length && { exclusions }), ...(claimReview && { claimReview }) };
@@ -103,7 +136,7 @@ export function acceptanceDecision(artifact, approved = false) {
 // authorization to spend and approval to propose a snapshot are separate.
 export function approveSnapshot(artifact, env) {
   const { plan, report } = artifact;
-  assert(!artifact.derivation && !artifact.kind);
+  assert(!artifact.derivation && !artifact.kind && !plan.migration);
   assert(plan.mode !== "diagnostic", "Diagnostic runs cannot be approved");
   assert.equal(env.APPROVE_DIGEST, fingerprint(artifact), "approval digest mismatch");
   assert.equal(plan.runId, env.SOURCE_RUN);

@@ -105,7 +105,7 @@ export async function runInference(inputs, env, {
       assert(remaining > 0);
       scoped.limits.timeoutMs = Math.min(scoped.limits.timeoutMs, remaining);
       const result = live
-        ? await transport.collectApproved({ ...approval, profile: scoped, body }, env, send, timeout, probe)
+        ? await transport.collectApproved({ ...approval, profile: scoped, body, plan, index: i }, env, send, timeout, probe)
         : { text: JSON.stringify(mockDomain(inputs.packets[i])), usage: null, estimatedMicroUsd: 0 };
       Object.assign(entry, { usage: result.usage, estimatedMicroUsd: result.estimatedMicroUsd });
       if (probe && !live) probe.data.mock = result;

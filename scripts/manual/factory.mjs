@@ -39,7 +39,16 @@ async function main() {
     assert(!diagnostic || command === "preflight");
     const inputs = generationInputs(diagnostic ? "full" : env.GENERATION);
     if (command === "preflight") {
-      if (env.SOURCE_RUN || env.APPROVE_DIGEST) {
+      if (env.MIGRATION === "true") {
+        assert(["live", "preflight"].includes(env.FACTORY_ACTION) && env.GENERATION === "full" &&
+          env.MODE === "live" && env.SOURCE_RUN === "52689934551" && env.DECISIONS_SHA);
+        const { recoverHosted } = await import("./migration.mjs");
+        const recovered = recoverHosted(directory + "/history", inputs);
+        const candidateSha256 = hash(recovered);
+        assert.equal(candidateSha256, env.APPROVE_DIGEST, "Changed recovery candidate");
+        const { plan, responses } = recovered;
+        inputs.repair = { plan, responses, candidateSha256, decisionsSha256: env.DECISIONS_SHA };
+      } else if (env.SOURCE_RUN || env.APPROVE_DIGEST) {
         assert(env.SOURCE_RUN && env.APPROVE_DIGEST);
         if (env.DECISIONS_SHA) {
           const { replayCandidate, candidateBytes } = await import("./factory-validate.mjs");
@@ -78,7 +87,8 @@ async function main() {
     const candidateSha256 = hash(candidate);
     save("candidate.json", candidate);
     const { status, coverage, counts, executionComplete, mechanicallyValid, semanticallyValid, quality } = candidate.report;
-    console.log(JSON.stringify({ candidateSha256, status, accounting: candidate.accounting, cumulativeAccounting: candidate.cumulativeAccounting,
+    console.log(JSON.stringify({ candidateSha256, status, accounting: candidate.accounting,
+      retainedAccounting: candidate.retainedAccounting, cumulativeAccounting: candidate.cumulativeAccounting,
       executionComplete, mechanicallyValid, semanticallyValid, quarantinedDomains: coverage.excluded.length,
       quarantinedReceipts: candidate.responses.filter(r => r.quarantine).length,
       essentialCoverage: quality.ready, coverageGaps: quality.gaps, releaseReady: false,

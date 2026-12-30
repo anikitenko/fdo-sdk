@@ -18,13 +18,17 @@ try {
   const parsed = JSON.parse(raw);
   const { plan } = parsed;
   const candidateSha256 = hash(parsed);
-  const artifact = replayCandidate(raw, { APPROVE_DIGEST: candidateSha256,
-    REVIEWED_REVISION: plan.revision, SOURCE_RUN: plan.runId });
+  const artifact = repair && plan.migration ?
+    (await import("./migration.mjs")).replayMigration(generationInputs("full"),
+      { plan, responses: parsed.responses, candidateSha256 }) :
+    replayCandidate(raw, { APPROVE_DIGEST: candidateSha256,
+      REVIEWED_REVISION: plan.revision, SOURCE_RUN: plan.runId });
+  assert(raw.equals(Buffer.from(JSON.stringify(artifact))));
   let expected;
   if (repair) {
     const selection = repairDecision(generationInputs(plan.mode), { ...artifact, candidateSha256 },
       decisions ? "repair" : "pending");
-    assert(selection.domains.length, "No affected domains");
+    assert(selection.domains.length || (!decisions && selection.blocked?.length), "No affected domains");
     expected = selection;
   } else {
     assert(qualityOf(artifact.report.preview).ready, "Insufficient coverage for promotion");
@@ -33,7 +37,7 @@ try {
   if (!decisions) console.log(JSON.stringify(expected, null, 2));
   else {
     const stat = fs.lstatSync(decisions);
-    assert(stat.isFile() && stat.size <= 1024 * 1024);
+    assert(stat.isFile() && stat.size <= 8 * 1024 * 1024);
     const rawDecision = fs.readFileSync(decisions, "utf8").trim();
     const reviewed = JSON.parse(rawDecision);
     // Reject duplicate keys, including escaped spellings. Allow the helper's

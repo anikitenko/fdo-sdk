@@ -2,7 +2,8 @@
 // slot identity. The model supplies neither a disposition nor a diagnostic.
 import assert from "node:assert/strict";
 import { checkDomainShape, claimInstructions, domainSchema, DomainShapeError } from "../lib/knowledge-domain.mjs";
-import { contract } from "../lib/knowledge-claims.mjs";
+import { accumulationContract, contract } from "../lib/knowledge-claims.mjs";
+import { residualInstructions } from "./factory-residual.mjs";
 import { grounded } from "../lib/knowledge-projection.mjs";
 import { mergeDomains } from "../lib/knowledge-snapshot.mjs";
 import { hash, meter } from "./proposal-contract.mjs";
@@ -97,10 +98,12 @@ function checkRows(context, rows, probe) {
 
 export function collectReceipt(context, request, result, previous, probe) {
   const { domain, digest, body } = request;
-  assert(context.contract === undefined || context.contract === contract);
-  const claims = context.contract === contract;
+  assert([undefined, contract, accumulationContract].includes(context.contract));
+  const claims = context.contract !== undefined;
   const packet = claims && slot(context, domain, digest);
-  if (claims) assert(body.instructions === claimInstructions && JSON.stringify(packet) === body.input &&
+  const target = context.contract === accumulationContract && context.targets.find(t => t.domain === domain);
+  if (claims) assert(body.instructions === (target ? residualInstructions(packet, target) : claimInstructions) &&
+    JSON.stringify(packet) === body.input &&
     hash(domainSchema(packet)) === hash(body.text.format.schema));
   const { text, usage, estimatedMicroUsd } = result;
   const receipt = { domain, digest, usage, estimatedMicroUsd };
@@ -173,8 +176,8 @@ export function receiptEntry(row) {
 // digest, closed metadata, immutable artifact binding and metering instead.
 export function verifyReceipts(context, responses, plan, profileAt) {
   assert(Array.isArray(responses) && responses.length <= plan.packets.length);
-  const claims = plan.version === "factory-v5";
-  assert(claims ? context.contract === contract && plan.mode !== "diagnostic" &&
+  const claims = ["factory-v5", "factory-v6"].includes(plan.version);
+  assert(claims ? context.contract === (plan.version === "factory-v6" ? accumulationContract : contract) && plan.mode !== "diagnostic" &&
     plan.profile.limits.candidateBytes === domainCandidateBytes
     : plan.version === "factory-v4" && context.contract === undefined);
   for (const [i, row] of responses.entries()) {

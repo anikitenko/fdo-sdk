@@ -4,6 +4,9 @@ import { createHash } from "node:crypto";
 import { compositions } from "./knowledge-quality.mjs";
 
 export const projection = "projection-v1";
+export const accumulatedProjection = "projection-v2";
+export const accumulationContract = "claim-v2";
+export const isProjection = candidate => [projection, accumulatedProjection].includes(candidate?.version);
 export const handle = (kind, key) =>
   kind + createHash("sha256").update(JSON.stringify(key)).digest("hex").slice(0, 15);
 export const normalize = term => term.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -11,15 +14,19 @@ const words = name => name.replace(/([A-Z])([A-Z][a-z])/g, "$1 $2")
   .replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z0-9]+/g) ?? [];
 const nameOf = subject => subject.split(":").at(-1);
 
-export function canonicalTerms(subject, rules, names) {
+export function canonicalTerms(subject, rules, names, version = projection) {
   const name = nameOf(subject), key = normalize(name);
   const base = (subject.startsWith("sym:./ui:") ? "sdk ui " : "sdk root ") + key;
   const sameEntry = names.get(key)?.filter(id => id.split(":")[1] === subject.split(":")[1]);
   const qualified = base.length <= 60 && sameEntry?.length === 1 ? base :
     base.slice(0, 41) + " " + handle("s", subject);
   const terms = [qualified];
-  if (names.get(key)?.length === 1 && /^[a-z][a-z0-9]{2,59}$/.test(key)) terms.push(key);
-  for (const when of rules.map(r => r.when).filter(w => w !== "example").sort())
+  const conditions = rules.map(r => r.when).filter(w => w !== "example").sort();
+  // Keep the qualified identity and every typed condition ahead of an
+  // optional shorthand when the six-key public index is full.
+  if ((version === projection || conditions.length < 5) &&
+      names.get(key)?.length === 1 && /^[a-z][a-z0-9]{2,59}$/.test(key)) terms.push(key);
+  for (const when of conditions)
     terms.push(when.replaceAll("-", " "));
   return terms.slice(0, 6);
 }
