@@ -2,6 +2,7 @@
 // No SDK client, cookie jar, shared connection, redirect handling, retry
 // middleware or configurable endpoint.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
 import { endpoint, envelope, hash, limits, meter, prepare } from "./proposal-contract.mjs";
@@ -112,11 +113,36 @@ function echoesKey(text, key) {
     escape.length === 1 ? escape : String.fromCharCode(parseInt(escape.slice(1), 16))).includes(key);
 }
 
+// At the last boundary, bind the exact bytes passed to https to the protected
+// approval again. Only the wall-clock timeout may shrink after preflight.
+function verifyDispatch({ plan, index, profile, revision, digest }, env, bytes) {
+  assert(plan && hash(plan) === digest && plan.endpoint === endpoint);
+  assert(plan.runId === env.GITHUB_RUN_ID && plan.revision === revision && plan.mode === env.GENERATION);
+  assert(Number.isSafeInteger(index) && index >= 0 && index < plan.packets.length);
+  const slot = plan.packets[index];
+  assert(slot.disposition === "request" && !plan.resume?.blocked.length);
+  assert(Buffer.byteLength(bytes) === slot.bytes && createHash("sha256").update(bytes).digest("hex") === slot.requestSha256);
+  const { timeoutMs } = profile.limits;
+  assert(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= plan.profile.limits.timeoutMs);
+  assert.deepEqual(profile, { ...plan.profile, boundMicroUsd: slot.boundMicroUsd,
+    limits: { ...plan.profile.limits, inputTokens: slot.inputTokens, timeoutMs } });
+  if (plan.version === "factory-v6") {
+    assert(env.MODEL === profile.model && env.REASONING === profile.reasoning);
+    assert(env.RATE === [profile.inputNanoUsd, profile.outputNanoUsd, profile.maxMicroUsd].join(","));
+    assert(env.EXPIRES === String(profile.expires));
+  }
+}
+
 // The caller claims the attempt first. Return only a bounded, completed,
 // metered receipt. Candidate syntax and SDK semantics belong to collection.
 export async function collectApproved(request, env, send = https.request, timeout = AbortSignal.timeout, probe) {
   checkApproval(request, env);
-  return exchange(request, env.OPENAI_API_KEY, send, timeout, probe);
+  const bytes = JSON.stringify(request.body);
+  // Only legacy in-memory transport fixtures lack a hosted request manifest.
+  if (request.plan || request.profile.reasoning || send === https.request || env.CLAIM_CONTRACT === "claim-v2")
+    verifyDispatch(request, env, bytes);
+  if (send === https.request) assert(Date.now() < request.profile.expires * 1000);
+  return exchange(request.profile, bytes, env.OPENAI_API_KEY, send, timeout, probe);
 }
 
 // Local admission owns the exclusive reservation, expiry, inventory and
@@ -130,17 +156,18 @@ export function collectLocal(plan, body, key, send, probe) {
   if (send === https.request) assertLocalProcess();
   assert(plan.mode === "local-qualification" && plan.promotable === false);
   assert(plan.endpoint === endpoint && plan.debug === "private-local" && plan.packets.length === 1);
-  assert(plan.packets[0].requestSha256 === hash(body) && plan.profile.model === "gpt-6-luna");
+  const bytes = JSON.stringify(body);
+  assert(plan.packets[0].requestSha256 === createHash("sha256").update(bytes).digest("hex") && plan.profile.model === "gpt-6-luna");
   assert(probe && typeof send === "function");
-  return exchange({ profile: plan.profile, body }, key, send, AbortSignal.timeout, probe);
+  return exchange(plan.profile, bytes, key, send, AbortSignal.timeout, probe);
 }
 
-async function exchange({ profile, body }, key, send, timeout, probe) {
+async function exchange(profile, requestBytes, key, send, timeout, probe) {
   const signal = timeout(profile.limits.timeoutMs);
   let bytes;
   probe?.stage("dispatch");
   try {
-    bytes = await post(JSON.stringify(body), key, send, signal, probe);
+    bytes = await post(requestBytes, key, send, signal, probe);
     assert(!signal.aborted);
   } catch {
     if (probe) {
@@ -187,6 +214,11 @@ export function parseProvider(bytes, profile, key, probe, http = { status: 200, 
     requireValue("response.object", "/object", "response", response.object);
     requireValue("response.model", "/model", profile.model, response.model);
     requireValue("response.tier", "/service_tier", "default", response.service_tier);
+    const reasoning = profile.reasoning && profile.reasoning !== "none";
+    if (reasoning || (profile.reasoning && response.reasoning)) {
+      requireValue("response.effort", "/reasoning/effort", profile.reasoning, response.reasoning?.effort);
+      requireValue("response.mode", "/reasoning/mode", "standard", response.reasoning?.mode ?? "standard");
+    }
     reason = "invalid-or-over-budget-usage";
     billing = meter(profile, response.usage, probe);
     probe?.stage("usage.metered");
@@ -195,12 +227,24 @@ export function parseProvider(bytes, profile, key, probe, http = { status: 200, 
     requireValue("response.error", "/error", null, response.error);
     requireValue("response.incomplete_details", "/incomplete_details", null, response.incomplete_details);
     requireValue("output.array", "/output", "array", response.output, Array.isArray(response.output));
-    requireValue("output.count", "/output", 1, response.output.length);
-    const [message] = response.output;
-    requireValue("output.type", "/output/0/type", "message", message?.type);
-    requireValue("output.role", "/output/0/role", "assistant", message.role);
-    requireValue("output.status", "/output/0/status", "completed", message.status);
-    const pointer = "/output/0/content";
+    // A reasoning model can prepend one opaque item. Never accept a tool,
+    // a second message or any visible content as part of this prefix.
+    const item = response.output[0];
+    const index = reasoning && item?.type === "reasoning" ? 1 : 0;
+    if (index) {
+      requireValue("output.reasoning", "/output/0", "opaque reasoning item", item,
+        (item.status == null || item.status === "completed") &&
+        (item.summary == null || (Array.isArray(item.summary) && !item.summary.length)) &&
+        item.content == null && item.encrypted_content == null &&
+        Object.keys(item).every(k => ["id", "type", "summary", "content", "status", "encrypted_content"].includes(k)));
+    }
+    requireValue("output.count", "/output", index + 1, response.output.length);
+    const message = response.output[index];
+    const path = "/output/" + index;
+    requireValue("output.type", path + "/type", "message", message?.type);
+    requireValue("output.role", path + "/role", "assistant", message.role);
+    requireValue("output.status", path + "/status", "completed", message.status);
+    const pointer = path + "/content";
     requireValue("content.array", pointer, "array", message.content, Array.isArray(message.content));
     requireValue("content.count", pointer, 1, message.content.length);
     const [content] = message.content;

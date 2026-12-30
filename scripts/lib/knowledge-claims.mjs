@@ -3,11 +3,13 @@
 import assert from "node:assert/strict";
 import { checkDomainShape, domainSchema } from "./knowledge-domain.mjs";
 import { checkClaim } from "./knowledge-behaviors.mjs";
-import { canonicalTerms, grounded, handle, normalize, projection, sameStep, workflow } from "./knowledge-projection.mjs";
+import { accumulatedProjection, accumulationContract, canonicalTerms, grounded, handle, normalize,
+  projection, sameStep, workflow } from "./knowledge-projection.mjs";
 import { qualityOf } from "./knowledge-quality.mjs";
 import { fingerprint, mergeDomains, verifyDependencies } from "./knowledge-snapshot.mjs";
 
 export const contract = "claim-v1";
+export { accumulationContract };
 const unique = xs => [...new Set(xs)].sort();
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const byId = (a, b) => compare(a.id, b.id);
@@ -41,15 +43,104 @@ function verifyAction(unit, step, packet, recipe) {
   if (problems.length) reject(unit, ...problems[0]);
 }
 
+function meaning({ subject, scope, receiver, action, when, outcome, relation }) {
+  return { ...(relation && { relation }), subject, scope, receiver, action, when, outcome };
+}
+
+function corroborate(items, byProof) {
+  const [primary, ...others] = items.sort((a, b) => byProof(a.u, b.u));
+  for (const { u } of others) {
+    u.corroborates = primary.u.id;
+    // The public recipe belongs only to the selected anchor's domain.
+    if (u.domain !== primary.u.domain) delete u.projectedId;
+  }
+}
+
+// Spend one public citation per supported pair. All alternative citations
+// remain in their own proof units. Older verified links keep their slots.
+function combineEdges(links, cores, generation) {
+  const age = u => generation.get(u.receiptSha256);
+  for (const [subject, edges] of links) {
+    const core = cores.get(subject);
+    const ordered = edges.sort((a, b) => age(a) - age(b) || compare(a.target, b.target) ||
+      compare(a.evidence.join(), b.evidence.join()) || byId(a, b));
+    for (const [target, matching] of group(ordered, u => u.target)) {
+      if (core.relatedSymbolIds.length === 4) {
+        for (const u of matching) {
+          u.disposition = "review-only";
+          u.reason = { code: "public-edge-limit" };
+        }
+        continue;
+      }
+      const [proof, ...others] = matching;
+      proof.projectedCitation = proof.evidence[0];
+      core.relatedSymbolIds.push(target);
+      core.evidence = unique([...core.evidence, proof.projectedCitation]);
+      for (const u of others) u.corroborates = proof.id;
+    }
+    core.relatedSymbolIds.sort();
+  }
+}
+
+// An abstention describes one attempt. It never withdraws a separate proof.
+function combineAbstentions(abstentions, cores, candidate) {
+  const resolved = new Set([...cores.values()].flatMap(c => [...c.symbolIds, ...c.relatedSymbolIds]));
+  const remaining = new Map();
+  for (const { u, reason } of abstentions) {
+    if (resolved.has(u.subject) || remaining.has(u.subject)) {
+      u.disposition = "review-only";
+      u.reason = { code: resolved.has(u.subject) ? "superseded-abstention" : "additional-abstention" };
+    } else remaining.set(u.subject, reason);
+  }
+  for (const reason of unique(remaining.values()))
+    candidate.abstentions.push({ reason, symbolIds: [...remaining.keys()].filter(id => remaining.get(id) === reason).sort() });
+}
+
 export function evaluateClaims(facts, rows, retained = []) {
+  return compile(facts, rows, retained, false);
+}
+
+// Callers authenticate each receipt and derive its generation from the
+// sealed ancestry. Delivery order is never a tie-breaker. A replayed receipt
+// is a set member, while two independently paid proofs remain two units.
+export function accumulateClaims(facts, rows, retained = []) {
+  const receipts = new Map();
+  assert(Array.isArray(rows) && rows.length > 0 && rows.length <= 1024, "Invalid receipt count");
+  for (const row of rows) {
+    const { receiptSha256, generation = 0, candidate, quarantine } = row;
+    assert(Number.isSafeInteger(generation) && generation >= 0, "Invalid receipt generation");
+    assert(Boolean(candidate) !== Boolean(quarantine), "Missing or ambiguous selection");
+    const prior = receipts.get(receiptSha256);
+    if (prior) assert.deepEqual(row, prior, "Conflicting receipt identity");
+    else receipts.set(receiptSha256, row);
+  }
+  const ordered = [...receipts.values()].sort((a, b) =>
+    (a.generation ?? 0) - (b.generation ?? 0) || compare(a.receiptSha256, b.receiptSha256));
+  return compile(facts, ordered, retained, true);
+}
+
+function compile(facts, rows, retained, accumulate) {
   const units = [], rules = [], flows = [], labels = [], observations = [];
   const all = facts.packets.flatMap(p => p.symbols);
   const names = group(all.map(s => s.id), named);
   const owners = new Map();
-  const byDomain = new Map(rows.map(r => [r.domain, r]));
-  assert(rows.length === byDomain.size && rows.length > 0);
+  const byDomain = group(rows, r => r.domain);
+  assert(accumulate || (rows.length === byDomain.size && rows.length > 0));
   const selected = facts.packets.filter(p => byDomain.has(p.domain));
-  assert(selected.length === rows.length);
+  assert(selected.length === byDomain.size);
+  assert(!retained.some(row => byDomain.has(row.domain)), "Overlapping retained domain");
+  const batches = selected.map(packet => {
+    const { domain } = packet;
+    const { digest, ...body } = packet;
+    assert.equal(fingerprint(body), digest, "Changed SDK packet");
+    const candidate = { version: accumulate ? accumulatedProjection : projection,
+      domain, concepts: [], rules: [], recipes: [], aliases: [], observations: [], compositions: [], abstentions: [] };
+    return { domain, digest, packet, candidate, cores: new Map(), links: new Map(), abstentions: [] };
+  });
+  const generation = new Map(rows.map(r => [r.receiptSha256, r.generation ?? 0]));
+  const byProof = (a, b) => generation.get(a.receiptSha256) - generation.get(b.receiptSha256) ||
+    compare(a.domain, b.domain) || compare(a.subject, b.subject) || compare(a.evidence.join(), b.evidence.join()) ||
+    byId(a, b);
   for (const packet of facts.packets) for (const e of packet.evidence) if (e.kind === "declaration") {
     for (const id of e.symbolIds) {
       const owner = fingerprint([e.path, e.selector, e.sha256]);
@@ -57,23 +148,31 @@ export function evaluateClaims(facts, rows, retained = []) {
       owners.set(id, owner);
     }
   }
-  const contexts = selected.map(packet => {
-    const { domain, digest } = packet;
-    const row = byDomain.get(domain);
+  const contexts = [];
+  for (const batch of batches) for (const row of byDomain.get(batch.domain)) {
+    const { domain, digest, packet, candidate, links, cores } = batch;
     assert(row.digest === digest && /^[a-f0-9]{64}$/.test(row.receiptSha256));
-    const { digest: expected, ...body } = packet;
-    assert.equal(fingerprint(body), expected, "Changed SDK packet");
+    if (accumulate && row.quarantine) {
+      reject(unit("receipt", "", row.quarantine, []), row.quarantine.code);
+      continue;
+    }
     const c = checkDomainShape(domainSchema(packet), row.candidate);
+    // Empty lists satisfy the wire schema. The paid receipt still needs an
+    // explicit exclusion even when an older claim keeps this domain indexed.
+    if (accumulate && !Object.values(c).some(v => Array.isArray(v) && v.length)) {
+      reject(unit("receipt", "", c, []), "silent-empty-response");
+      continue;
+    }
+    if (accumulate && !c.concepts.length && !c.abstentions.length)
+      reject(unit("receipt", "", c, []), "silent-empty-response");
     const symbols = new Map([...packet.symbols, ...packet.references ?? []].map(s => [s.id, s]));
     const refs = new Map(packet.evidence.map(e => [e.id, e]));
     const declined = c.abstentions.flatMap(a => a.symbolIds);
     const ids = [...c.concepts, ...c.rules, ...c.recipes, ...c.observations, ...c.compositions];
-    const cores = new Map(), links = new Map(), proposals = new Map();
-    const candidate = { version: projection, domain, concepts: [], rules: [], recipes: [],
-      aliases: [], observations: [], compositions: [], abstentions: [] };
+    const proposals = new Map();
     function unit(kind, path, input, evidence, fields = {}) {
       const inputSha256 = fingerprint(input), receiptSha256 = row.receiptSha256;
-      const id = fingerprint([contract, domain, digest, receiptSha256, path, inputSha256]);
+      const id = fingerprint([accumulate ? accumulationContract : contract, domain, digest, receiptSha256, path, inputSha256]);
       const result = { id, kind, domain, receiptSha256, path, inputSha256, evidence: unique(evidence),
         ...fields, disposition: "verified" };
       units.push(result);
@@ -99,6 +198,7 @@ export function evaluateClaims(facts, rows, retained = []) {
         const u = unit("abstention", `/abstentions/${i}/symbolIds/${j}`, a, [], { subject });
         if (declined.filter(id => id === subject).length !== 1) reject(u, "ambiguous-abstention");
         else if (c.concepts.some(g => g.symbolIds.includes(subject))) reject(u, "contradictory-abstention");
+        else if (accumulate) batch.abstentions.push({ u, reason: a.reason });
         else symbolIds.push(subject);
       }
       if (symbolIds.length) candidate.abstentions.push({ reason: a.reason, symbolIds: symbolIds.sort() });
@@ -157,6 +257,34 @@ export function evaluateClaims(facts, rows, retained = []) {
       }
       g.terms.forEach((term, j) => label(path + "/terms/" + j, term, [...local.values()], [...local.keys()]));
     }
+    const ctx = { c, packet, candidate, ids, proposals, unit, label, refs, symbols, declined, rules: new Map() };
+    for (const [i, rule] of c.rules.entries()) {
+      const { subject, when, conceptId, evidence } = rule;
+      // A globally unique handle can still name a rule, recipe or observation.
+      // Only the unambiguous concept table may resolve this reference.
+      const proposal = proposals.get(conceptId);
+      const core = proposal?.local.get(subject);
+      const u = unit("rule", "/rules/" + i, rule, evidence, { subject, when, dependencies: core ? [core.id] : [] });
+      verifyAction(u, rule, packet, false);
+      if (ambiguous(ids, rule.id) || !proposal) reject(u, "ambiguous-or-missing-handle");
+      else if (!core) {
+        u.dependencies = proposal.attempts.map(d => d.id);
+        if (u.reason) u.behaviorFailure = u.reason;
+        reject(u, "unresolved-rule-primary");
+      }
+      const item = { ctx, rule, u };
+      rules.push(item);
+      if (!ambiguous(ids, rule.id)) ctx.rules.set(rule.id, item);
+    }
+    contexts.push(ctx);
+  }
+
+  for (const { links, cores, candidate, abstentions } of batches) {
+    if (accumulate) {
+      combineEdges(links, cores, generation);
+      combineAbstentions(abstentions, cores, candidate);
+      continue;
+    }
     // A repeated primary can supply more than four targets. Project by
     // canonical ID, keeping excess pairs and all citations visible to review.
     for (const [subject, edges] of links) {
@@ -184,36 +312,24 @@ export function evaluateClaims(facts, rows, retained = []) {
         if (!matching.some(valid)) core.relatedSymbolIds.pop();
       }
     }
-    const ctx = { domain, digest, c, packet, candidate, ids, cores, proposals, unit, label, refs, symbols, declined, rules: new Map() };
-    for (const [i, rule] of c.rules.entries()) {
-      const { subject, when, conceptId, evidence } = rule;
-      // A globally unique handle can still name a rule, recipe or observation.
-      // Only the unambiguous concept table may resolve this reference.
-      const proposal = proposals.get(conceptId);
-      const core = proposal?.local.get(subject);
-      const u = unit("rule", "/rules/" + i, rule, evidence, { subject, when, dependencies: core ? [core.id] : [] });
-      verifyAction(u, rule, packet, false);
-      if (ambiguous(ids, rule.id) || !proposal) reject(u, "ambiguous-or-missing-handle");
-      else if (!core) {
-        u.dependencies = proposal.attempts.map(d => d.id);
-        if (u.reason) u.behaviorFailure = u.reason;
-        reject(u, "unresolved-rule-primary");
-      }
-      const item = { ctx, rule, u };
-      rules.push(item);
-      if (!ambiguous(ids, rule.id)) ctx.rules.set(rule.id, item);
-    }
-    return ctx;
-  });
+  }
 
   const decisionKey = r => {
     assert(owners.has(r.subject), "Missing declaration owner");
-    return owners.get(r.subject) + ":" + r.when;
+    // A shared declaration can back different exports and entrypoints.
+    return (accumulate ? r.subject : owners.get(r.subject)) + ":" + r.when;
   };
   const prior = retained.flatMap(r => r.candidate.rules);
   const occupied = new Set(prior.map(decisionKey));
   for (const [key, items] of group(rules.filter(r => valid(r.u)), x => decisionKey(x.rule))) {
-    if (items.length > 1 || occupied.has(key)) {
+    if (accumulate && !occupied.has(key)) {
+      // Compare all semantic fields after checking each independent proof.
+      // An illustration can be grounded by different exact example spans.
+      const signatures = unique(items.map(({ rule }) => fingerprint(meaning(rule))));
+      if (signatures.length > 1) {
+        for (const { u } of items) reject(u, "contradictory-rule");
+      } else corroborate(items, byProof);
+    } else if (items.length > 1 || occupied.has(key)) {
       const conflict = unique(items.map(x => x.rule.relation)).length > 1;
       for (const { u } of items) reject(u, conflict ? "contradictory-rule" : "duplicate-rule");
     }
@@ -222,15 +338,20 @@ export function evaluateClaims(facts, rows, retained = []) {
   for (const { ctx, rule, u } of rules) if (valid(u)) {
     const { subject, when } = rule;
     u.projectedId = handle("r", [subject, when]);
-    ctx.candidate.rules.push({ ...rule, id: u.projectedId, conceptId: handle("c", subject), evidence: u.evidence });
+    if (u.corroborates) continue;
+    const ids = { id: u.projectedId, conceptId: handle("c", subject) };
+    ctx.candidate.rules.push(accumulate ? { ...ids, ...meaning(rule), evidence: u.evidence } :
+      { ...rule, ...ids, evidence: u.evidence });
     accepted.set(decisionKey(rule), { rule, u });
   }
-  for (const ctx of contexts) {
-    const { c, packet, candidate, ids, cores, proposals, unit, label, refs, symbols, declined } = ctx;
+  for (const { candidate, cores } of batches) {
     for (const [subject, core] of cores) {
-      core.terms = canonicalTerms(subject, candidate.rules.filter(r => r.conceptId === core.id), names);
+      core.terms = canonicalTerms(subject, candidate.rules.filter(r => r.conceptId === core.id), names, candidate.version);
       candidate.concepts.push(core);
     }
+  }
+  for (const ctx of contexts) {
+    const { c, packet, candidate, ids, proposals, unit, label, refs, symbols, declined } = ctx;
     for (const [i, recipe] of c.recipes.entries()) {
       const path = "/recipes/" + i;
       const proposal = proposals.get(recipe.conceptId);
@@ -257,6 +378,7 @@ export function evaluateClaims(facts, rows, retained = []) {
       else if (!flow) reject(u, "incomplete-or-unordered-workflow");
       else {
         const subject = anchors[0];
+        if (accumulate) u.subject = subject;
         u.dependencies.push(proposal.local.get(subject).id, ...proposal.edges.filter(e =>
           valid(e) && e.subject === subject && subjects.includes(e.target)).map(e => e.id));
         u.projectedId = flow.id;
@@ -302,26 +424,51 @@ export function evaluateClaims(facts, rows, retained = []) {
   for (const items of group(observations.filter(x => validSuggestion(x.u)), x => fingerprint([x.o.subject, x.o.operations])).values())
     if (items.length > 1) for (const { u } of items) reject(u, "ambiguous-observation");
   for (const { o, u, label, path } of observations) label(path + "/intent", o.intent, [u], [o.subject]);
-  for (const items of group(flows.filter(x => valid(x.u)), x => x.flow.intent).values())
-    if (items.length > 1) for (const { u } of items) reject(u, "duplicate-recipe-intent");
+  const priorRecipes = retained.flatMap(r => r.candidate.recipes);
+  for (const [intent, items] of group(flows.filter(x => valid(x.u)), x => x.flow.intent)) {
+    const priorRecipe = accumulate && priorRecipes.find(r => r.intent === intent);
+    if (priorRecipe) {
+      for (const { u, recipe } of items) {
+        if (recipe.steps.length === priorRecipe.steps.length &&
+            recipe.steps.every((step, i) => sameStep(priorRecipe.steps[i], step))) {
+          u.retainedRecipe = fingerprint(priorRecipe);
+          delete u.projectedId;
+        } else reject(u, "conflicting-retained-recipe");
+      }
+    } else if (accumulate && unique(items.map(x => fingerprint(x.recipe.steps.map(meaning)))).length === 1)
+      corroborate(items, byProof);
+    else if (items.length > 1) for (const { u } of items) reject(u, "duplicate-recipe-intent");
+  }
   for (const { candidate, flow, u, recipe, anchors, label, path, subjects } of flows) {
-    if (valid(u)) candidate.recipes.push({ ...flow, conceptId: handle("c", anchors[0]),
-      steps: recipe.steps.map(s => ({ ...s, evidence: unique(s.evidence) })) });
+    if (valid(u) && !u.corroborates && !u.retainedRecipe) candidate.recipes.push({ ...flow, conceptId: handle("c", anchors[0]),
+      steps: recipe.steps.map(s => ({ ...(accumulate ? meaning(s) : s), evidence: unique(s.evidence) })) });
     label(path + "/intent", recipe.intent, [u], subjects, recipe.steps.map(s => s.when));
   }
   for (const items of group(labels, x => normalize(x.text)).values())
     if (unique(items.map(x => fingerprint(x.subjects))).length > 1 ||
         unique(items.filter(x => x.u.kind === "alias").flatMap(x => x.u.dependencies)).length > 1)
       for (const { u } of items) reject(u, "ambiguous-term");
-  const domains = contexts.map(({ domain, digest, candidate }) => {
+  const domains = batches.map(({ domain, digest, candidate }) => {
     for (const list of [candidate.concepts, candidate.rules, candidate.recipes]) list.sort(byId);
+    const receipts = byDomain.get(domain);
+    if (accumulate && receipts.every(r => r.quarantine)) return { domain, digest, quarantine: receipts[0].quarantine };
     return candidate.concepts.length || candidate.abstentions.length ? { domain, digest, candidate } :
       { domain, digest, quarantine: { phase: "semantic", code: "no-supported-claims", path: "" } };
   });
   const included = new Set([...domains, ...retained].map(r => r.domain));
   const scope = { packets: facts.packets.filter(p => included.has(p.domain)), identityPackets: facts.packets };
   const result = mergeDomains(scope, [...domains, ...retained]);
-  assert(result.rejected.every(r => r.diagnostic?.code === "no-supported-claims"), "Projection failed strict replay");
+  assert(result.rejected.every(r => r.diagnostic && domains.some(d => d.domain === r.domain &&
+    d.quarantine === r.diagnostic)), "Projection failed strict replay");
+  if (accumulate) {
+    const seen = new Map(units.map(u => [u.id, u]));
+    assert.equal(seen.size, units.length, "Ambiguous occurrence identity");
+    for (const u of units.filter(valid)) {
+      const deps = [...(u.dependencies ?? []), ...(u.corroborates ? [u.corroborates] : [])];
+      assert(deps.every(id => valid(seen.get(id))), "Unresolved claim dependency");
+    }
+    units.sort(byId);
+  }
   verifyDependencies([...domains, ...retained], result.data);
   return { ...result, domains, units, quality: qualityOf(result.data) };
 }

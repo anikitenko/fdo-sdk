@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { asciiCompare, sha256Buffer } from "./authoring-api-lib.mjs";
 import { domainSchema, DomainShapeError, checkDomainShape } from "./knowledge-domain.mjs";
 import { searchLabel, claimHandle } from "./knowledge-labels.mjs";
-import { canonicalTerms, handle, projection, sameStep, workflow } from "./knowledge-projection.mjs";
+import { accumulatedProjection, accumulationContract, canonicalTerms, handle, isProjection,
+  sameStep, workflow } from "./knowledge-projection.mjs";
 
 import { checkClaim } from "./knowledge-behaviors.mjs";
 import { assertReady, decisionsFor, publicDigest } from "./knowledge-quality.mjs";
@@ -68,12 +69,16 @@ function orderedSteps(steps, claim, path, reject) {
 
 function validateDomain(packet, candidate, names, probe) {
   const schema = domainSchema(packet);
-  const projected = candidate?.version === projection;
-  // Not a wire format. One local symbol per core may expand the eight
-  // four-symbol discovery groups. Everything else retains the wire bounds.
+  const projected = isProjection(candidate);
+  // Internal projections can contain more than the wire format's eight
+  // groups. Bound accumulated claims by packet and installed graph limits.
   if (projected) {
-    schema.properties.version.enum = [projection];
+    schema.properties.version.enum = [candidate.version];
     schema.properties.concepts.maxItems = packet.symbols.length;
+    if (candidate.version === accumulatedProjection) {
+      schema.properties.rules.maxItems = Math.min(1536, 12 * packet.symbols.length);
+      schema.properties.recipes.maxItems = Math.min(512, 4 * packet.symbols.length);
+    }
   }
   try { checkDomainShape(schema, candidate); }
   catch (error) {
@@ -85,7 +90,9 @@ function validateDomain(packet, candidate, names, probe) {
     assert(!aliases.length && !observations.length && !compositions.length);
     for (const c of concepts) {
       assert(c.symbolIds.length === 1 && c.id === handle("c", c.symbolIds[0]));
-      assert.deepEqual(c.terms, canonicalTerms(c.symbolIds[0], rules.filter(r => r.conceptId === c.id), names));
+      assert.deepEqual(c.terms, canonicalTerms(c.symbolIds[0], rules.filter(r => r.conceptId === c.id), names, candidate.version));
+      assert(rules.filter(r => r.conceptId === c.id).length <= 12);
+      assert(recipes.filter(r => r.conceptId === c.id).length <= 4);
     }
     for (const r of rules) assert.equal(r.id, handle("r", [r.subject, r.when]));
     for (const r of recipes) assert.deepEqual({ id: r.id, intent: r.intent }, workflow(r.steps));
@@ -296,7 +303,8 @@ export function mergeDomains(facts, domains, exclusions = [], probe) {
     if (e.kind === "declaration") for (const id of e.symbolIds)
       owners.set(id, fingerprint([e.path, e.selector, e.sha256]));
   }
-  const decisionKey = row => owners.get(row.subject) + ":" + row.when;
+  const exactSubjects = domains.some(r => r.candidate?.version === accumulatedProjection);
+  const decisionKey = row => (exactSubjects ? row.subject : owners.get(row.subject)) + ":" + row.when;
   for (const packet of facts.identityPackets ?? facts.packets) for (const { id } of packet.symbols) {
     const name = normalize(id.split(":").at(-1));
     if (!names.has(name)) names.set(name, []);
@@ -404,6 +412,69 @@ function checkOrigin(origin) {
   assert(hex.test(origin.planSha256) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(origin.model));
 }
 
+// A merged domain can have many independent owners. Its display origin
+// cannot authenticate all claims or represent every paid receipt.
+function verifyReceiptReview(source, reviewed) {
+  const { units, receipts, retainedSource, superseded } = source.claimReview;
+  assert(Array.isArray(receipts) && receipts.length && receipts.length <= 1024, "Missing receipt review");
+  const bindings = new Map(), required = new Set(), accepted = new Set();
+  const domains = new Map(reviewed.map(r => [r.domain, r]));
+  const retained = retainedSource?.receipts ?? [];
+  assert(Array.isArray(retained) && retained.length <= 1024);
+  const seen = new Set();
+  for (const receipt of [...receipts, ...retained]) {
+    exactKeys(receipt, "domain digest receiptSha256 origin");
+    const { domain, digest, receiptSha256, origin } = receipt;
+    checkOrigin(origin);
+    assert(hex.test(receiptSha256) && !seen.has(receiptSha256), "Duplicate or invalid receipt");
+    seen.add(receiptSha256);
+    assert(domains.get(domain)?.digest === digest, "Unbound receipt");
+  }
+  for (const r of receipts) bindings.set(r.receiptSha256, r.domain);
+  assert(receipts.some(r => fingerprint(r.origin) === fingerprint(source.approval.origin)), "Unknown approval run");
+  for (const row of reviewed) {
+    const contributors = receipts.filter(r => r.domain === row.domain);
+    const prior = retained.filter(r => r.domain === row.domain);
+    if (!contributors.length) {
+      assert(row.candidate && retainedSource, "Missing receipt provenance");
+      if (row.candidate.version === accumulatedProjection)
+        assert(prior.some(r => fingerprint(r.origin) === fingerprint(row.origin)), "Missing retained receipt");
+      continue;
+    }
+    assert(!prior.length, "Retained receipt for replaced domain");
+    assert(contributors.some(r => fingerprint(r.origin) === fingerprint(row.origin) &&
+      (row.candidate || row.receiptSha256 === r.receiptSha256)), "Unknown domain receipt");
+    if (!row.candidate) continue;
+    assert.equal(row.candidate.version, accumulatedProjection);
+    const { concepts, rules, recipes } = row.candidate;
+    for (const record of [...concepts, ...rules, ...recipes]) required.add(row.domain + ":" + record.id);
+  }
+  const inspected = new Set();
+  for (const unit of units) {
+    const domain = bindings.get(unit.receiptSha256);
+    assert(domain, "Unit missing receipt");
+    inspected.add(unit.receiptSha256);
+    if (Object.hasOwn(unit, "projectedId")) {
+      const id = domain + ":" + unit.projectedId;
+      assert(unit.decision === "accept" && required.has(id), "Unknown approved projection");
+      accepted.add(id);
+    }
+  }
+  assert.equal(inspected.size, bindings.size, "Receipt without a unit decision");
+  assert.deepEqual(accepted, required, "Incomplete receipt-backed unit review");
+  if (superseded) {
+    assert(Array.isArray(superseded) && superseded.length > 0 && superseded.length <= 3072);
+    unique(superseded.map(s => s.kind + ":" + s.id));
+    for (const row of superseded) {
+      exactKeys(row, "id kind domain digest sha256 decision");
+      const { id, kind, domain, digest, sha256, decision } = row;
+      assert(["concepts", "rules", "recipes"].includes(kind) && id.startsWith(domain + ":"));
+      assert(hex.test(sha256) && hex.test(digest) && domains.get(domain)?.digest === digest);
+      assert(decision === "supersede", "Unreviewed knowledge removal");
+    }
+  }
+}
+
 export function seal(snapshot, origin, candidateSha256, decisionsSha256) {
   const snapshotSha256 = fingerprint({ snapshot, origin, candidateSha256, decisionsSha256 });
   return { ...snapshot, approval: { origin, candidateSha256, decisionsSha256, snapshotSha256 } };
@@ -436,17 +507,20 @@ export function verifySource(source) {
     }
   }
   if (source.claimReview) {
-    const { contract, units, derivation, retainedSource } = source.claimReview;
+    const { contract, units, derivation, retainedSource, superseded } = source.claimReview;
+    const accumulated = contract === accumulationContract;
     exactKeys(source.claimReview, "contract units" + (derivation ? " derivation" : "") +
-      (retainedSource ? " retainedSource" : ""));
+      (retainedSource ? " retainedSource" : "") + (accumulated ? " receipts" : "") +
+      (accumulated && superseded ? " superseded" : ""));
     if (retainedSource) {
-      exactKeys(retainedSource, "sourceSha256 reviewSha256");
+      exactKeys(retainedSource, "sourceSha256 reviewSha256" + (accumulated && retainedSource.receipts ? " receipts" : ""));
       assert(hex.test(retainedSource.sourceSha256) && hex.test(retainedSource.reviewSha256));
     }
-    assert(contract === "claim-v1" && Array.isArray(units));
+    assert((contract === "claim-v1" || (accumulated && !derivation)) && Array.isArray(units));
     unique(units.map(u => u.id));
     for (const u of units) {
-      exactKeys(u, "id unitSha256 decision");
+      exactKeys(u, "id unitSha256 decision" + (accumulated ? " receiptSha256" +
+        (Object.hasOwn(u, "projectedId") ? " projectedId" : "") : ""));
       assert(hex.test(u.id) && hex.test(u.unitSha256) && ["accept", "exclude"].includes(u.decision));
     }
     if (derivation) {
@@ -460,7 +534,7 @@ export function verifySource(source) {
       decisions: source.decisions, ...(source.exclusions && { exclusions: source.exclusions }),
       ...(source.claimReview && { claimReview: source.claimReview }) }), "altered exclusion decisions");
   const reviewed = [...source.domains, ...(source.exclusions ?? [])];
-  const projected = source.domains.filter(r => r.candidate.version === projection);
+  const projected = source.domains.filter(r => isProjection(r.candidate));
   if (projected.length) {
     assert(source.claimReview, "Missing unit review");
     const current = projected.filter(r => fingerprint(r.origin) === fingerprint(approval.origin));
@@ -470,7 +544,11 @@ export function verifySource(source) {
   }
   assert(reviewed.length <= 128);
   unique(reviewed.map(d => d.domain));
-  assert(reviewed.some(d => fingerprint(d.origin) === fingerprint(approval.origin)), "unknown origin");
+  if (source.claimReview?.contract === accumulationContract) verifyReceiptReview(source, reviewed);
+  else {
+    assert(!projected.some(r => r.candidate.version === accumulatedProjection), "Missing receipt review");
+    assert(reviewed.some(d => fingerprint(d.origin) === fingerprint(approval.origin)), "unknown origin");
+  }
   for (const row of source.domains) {
     exactKeys(row, "domain digest origin candidate");
     assert(hex.test(row.digest) && row.domain === row.candidate.domain);
@@ -488,13 +566,13 @@ export function selectPackets(facts, source, mode) {
   const stable = unchanged.flatMap(d => d.candidate.rules);
   // Even when a recipe packet is unchanged, replacement of a referenced
   // rule invalidates its prior approval. Select both in the sealed plan.
-  const reusable = unchanged.filter(d => d.candidate.version !== projection ||
+  const reusable = unchanged.filter(d => !isProjection(d.candidate) ||
     d.candidate.recipes.every(r => r.steps.every(s => stable.some(rule => sameStep(rule, s)))));
   return facts.packets.filter(p => !reusable.some(d => d.domain === p.domain));
 }
 
 export function verifyDependencies(domains, data) {
-  for (const { candidate } of domains) if (candidate?.version === projection)
+  for (const { candidate } of domains) if (isProjection(candidate))
     for (const recipe of candidate.recipes) for (const step of recipe.steps)
       assert(data.grammar.some(r => sameStep(r, step)), "Unverified recipe dependency");
 }

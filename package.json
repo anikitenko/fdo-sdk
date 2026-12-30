@@ -247,14 +247,14 @@
     "test:coverage": "vitest run --coverage",
     "commitlint": "commitlint --from=HEAD~1 --to=HEAD --verbose",
     "coverage:open": "npx opn coverage/lcov-report/index.html || true",
-    "prepublishOnly": "npm test && npm run test:examples && npm run verify:docs && npm run build && npm run verify:pack",
+    "prepublishOnly": "npm test && npm run test:examples && npm run verify:docs && npm run build && npm run verify:pack && node scripts/generate-knowledge.mjs --release",
     "verify:authoring": "node scripts/verify-authoring-release.mjs",
     "build:esm": "node scripts/generate-esm-exports.cjs",
     "build:ui": "webpack --config webpack.ui.config.cjs",
     "build:ui-contract": "node scripts/generate-ui-contract.cjs",
     "build:knowledge": "tsc --project scripts/knowledge/tsconfig.json && node scripts/generate-knowledge.mjs",
     "test:knowledge": "node --test scripts/knowledge/test.mjs scripts/knowledge/archive-cases.mjs scripts/knowledge/inventory-cases.mjs scripts/knowledge/snapshot-cases.mjs scripts/knowledge/acceptance-cases.mjs",
-    "test:factory": "node --test --test-concurrency=4 scripts/manual/claim-cases.mjs scripts/manual/collection-cases.mjs scripts/manual/trace-auth-cases.mjs scripts/manual/requalification-cases.mjs scripts/manual/local-qualification-cases.mjs scripts/knowledge/claim-pack-cases.mjs scripts/manual/debug-cases.mjs scripts/manual/factory-cases.mjs scripts/manual/checkpoint-cases.mjs scripts/manual/transport-cases.mjs scripts/manual/label-cases.mjs scripts/manual/mixed-cases.mjs scripts/knowledge/release-cases.mjs scripts/knowledge/evaluation/evaluation-cases.mjs",
+    "test:factory": "node --test --test-concurrency=4 scripts/manual/claim-cases.mjs scripts/manual/collection-cases.mjs scripts/knowledge/accumulation-cases.mjs scripts/manual/hosted-history-cases.mjs scripts/manual/residual-cases.mjs scripts/manual/repair-cases.mjs scripts/manual/trace-auth-cases.mjs scripts/manual/requalification-cases.mjs scripts/manual/local-qualification-cases.mjs scripts/knowledge/claim-pack-cases.mjs scripts/manual/debug-cases.mjs scripts/manual/factory-cases.mjs scripts/manual/checkpoint-cases.mjs scripts/manual/transport-cases.mjs scripts/manual/label-cases.mjs scripts/manual/mixed-cases.mjs scripts/knowledge/release-cases.mjs scripts/knowledge/evaluation/evaluation-cases.mjs",
     "verify:knowledge": "node scripts/generate-knowledge.mjs --check"
   },
   "devDependencies": {
