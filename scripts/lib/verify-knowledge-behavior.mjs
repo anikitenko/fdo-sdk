@@ -15,11 +15,15 @@ export function verifyBehavior(data, sourceSha256) {
   assert.equal(facts.sourceSha256, sourceSha256, "Behavior verification requires the current tree");
   const current = new Map(facts.packets.flatMap(p => p.evidence).map(e => [e.id, e]));
   const tests = [];
+  const behavioral = new Set([...data.grammar, ...data.recipes.flatMap(r => r.steps)]
+    .filter(r => r.when !== "example").flatMap(r => r.evidence));
   for (const ref of data.sources) {
     const { excerpt, ...citation } = current.get(ref.id);
     assert.deepEqual(citation, ref, "Stale citation");
     if (ref.kind !== "test") continue;
-    assert(matchesWitness(ref, ref.role));
+    // An ordinary test span can witness co-occurrence without proving a
+    // typed outcome. Still check its exact bytes and execute the test below.
+    if (behavioral.has(ref.id)) assert(ref.role && matchesWitness(ref, ref.role));
     const file = regularFile(process.cwd(), ref.path);
     const bytes = fs.readFileSync(file);
     const [, start, end] = /^bytes:(\d+)-(\d+)$/.exec(ref.selector);

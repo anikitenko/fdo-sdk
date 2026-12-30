@@ -1,13 +1,14 @@
 // This path is also loaded on a fresh runner without dependencies or SDK code.
 import assert from "node:assert/strict";
 import { debugBinding } from "./factory-debug.mjs";
-import { domainInstructions, domainSchema } from "../lib/knowledge-domain.mjs";
-import { receiptEntry, verifyReceipts } from "./factory-receipts.mjs";
+import { claimInstructions, domainInstructions, domainSchema } from "../lib/knowledge-domain.mjs";
+import { contract } from "../lib/knowledge-claims.mjs";
+import { domainCandidateBytes, receiptEntry, verifyReceipts } from "./factory-receipts.mjs";
 import { collectionContext, repairDecision } from "./factory-repair.mjs";
 import { cost, endpoint, hash, limits, meter, responseBody } from "./proposal-contract.mjs";
 
 const bounds = Object.freeze({
-  ...limits, requestBytes: 57344, candidateBytes: 24576,
+  ...limits, requestBytes: 57344, candidateBytes: domainCandidateBytes,
   inputTokens: 65536, outputTokens: 4096, ceilingMicroUsd: 1000000,
   maxRequests: 128, runMs: 3600000, runCeilingMicroUsd: 25000000,
 });
@@ -42,8 +43,13 @@ function buildPlan(inputs, env, now, depth, debug) {
   assert.match(revision, /^[a-f0-9]{40}$/);
   assert.match(runId, /^[1-9]\d{0,19}$/);
   const diagnostic = mode === "diagnostic";
+  assert(env.CLAIM_CONTRACT === undefined || env.CLAIM_CONTRACT === contract, "Unknown claim contract");
+  const claims = !diagnostic && env.CLAIM_CONTRACT === contract;
+  const version = claims ? "factory-v5" : "factory-v4";
   const { repair } = inputs;
   assert(!repair || (!inputs.checkpoint && !diagnostic));
+  for (const parent of [inputs.checkpoint, repair])
+    if (parent) assert(parent.plan.version === version, "Cannot change collection contract within a run");
   assert(repair || !env.DECISIONS_SHA, "Unexpected repair decision");
   assert(diagnostic || mode === "full" || mode === "incremental");
   const { sourceSha256, contractSha256, previousSha256 } = inputs;
@@ -84,7 +90,11 @@ function buildPlan(inputs, env, now, depth, debug) {
   const manifest = packets.map((packet, index) => {
     const { domain, digest } = packet;
     assert.match(digest, /^[a-f0-9]{64}$/);
-    const body = responseBody(profile, packet, domainInstructions, "sdk_domain_v3", domainSchema(packet));
+    if (claims) {
+      const { digest: expected, ...content } = packet;
+      assert(hash(content) === expected, "Stale SDK packet");
+    }
+    const body = responseBody(profile, packet, claims ? claimInstructions : domainInstructions, "sdk_domain_v3", domainSchema(packet));
     const bytes = Buffer.byteLength(JSON.stringify(body));
     assert(bytes <= bounds.requestBytes, "Domain request exceeds byte limit");
     const inputTokens = bytes + framingTokens;
@@ -104,7 +114,7 @@ function buildPlan(inputs, env, now, depth, debug) {
     return { domain, digest, disposition, requestSha256, bytes, inputTokens, outputTokens, boundMicroUsd };
   });
   assert(totals.boundMicroUsd <= profile.maxMicroUsd, "Run exceeds approved ceiling");
-  const plan = { version: "factory-v4", revision, runId, mode, profile, endpoint, ...(debug && { debug }),
+  const plan = { version, revision, runId, mode, profile, endpoint, ...(debug && { debug }),
     sourceSha256, contractSha256, previousSha256, packets: manifest, totals, resume,
     inventorySha256: hash([inputs.packets, inputs.retained]), ...(repair && { repair }) };
   assert(Buffer.byteLength(JSON.stringify(plan)) <= maxCheckpointBytes - packets.length * (bounds.candidateBytes + 1024),
@@ -159,6 +169,8 @@ export function replayPlan(inputs, plan, responses, depth = 0) {
   const { profile, revision, runId, mode, resume, repair } = plan;
   const live = profile.mode === "live";
   const env = { REVIEWED_REVISION: revision, GITHUB_RUN_ID: runId, GENERATION: mode, MODE: profile.mode };
+  if (plan.version === "factory-v5") env.CLAIM_CONTRACT = contract;
+  else assert.equal(plan.version, "factory-v4");
   if (live) Object.assign(env, { MODEL: profile.model, EXPIRES: String(profile.expires),
     RATE: [profile.inputNanoUsd, profile.outputNanoUsd, profile.maxMicroUsd].join(",") });
   if (repair) Object.assign(env, { SOURCE_RUN: repair.plan.runId, APPROVE_DIGEST: repair.candidateSha256,

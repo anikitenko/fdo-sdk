@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import { verifyBehavior } from "../lib/verify-knowledge-behavior.mjs";
 import { inventory } from "../lib/knowledge-inventory.mjs";
-import { changes, fingerprint, mergeDomains, seal, selectPackets, verifySource } from "../lib/knowledge-snapshot.mjs";
+import { changes, fingerprint, mergeDomains, seal, selectPackets, verifyDependencies, verifySource } from "../lib/knowledge-snapshot.mjs";
 import { decisionsFor, decisionHash, qualityOf } from "../lib/knowledge-quality.mjs";
 import { readSource } from "../lib/knowledge.mjs";
-import { parentOf, resolved } from "./factory-repair.mjs";
+import { parentOf, projectRows, resolved } from "./factory-repair.mjs";
+import { contract } from "../lib/knowledge-claims.mjs";
 
 function select(facts, source, mode) {
   const { sourceSha256, contractSha256 } = facts;
@@ -37,17 +38,24 @@ export function reviewSnapshot(facts, previous, plan, responses) {
   assert(responses.every(r => requested.has(r.domain)), "unexpected response");
   const domains = [...(selected.retained?.domains ?? [])];
   const excluded = [];
-  for (const { row, owner } of current.values()) {
+  const projected = plan.version === "factory-v5" && projectRows(facts, current, domains);
+  for (const { row: receipt, owner } of current.values()) {
+    const row = projected && !receipt.quarantine ? projected.domains.find(d => d.domain === receipt.domain) : receipt;
     if (row.quarantine) {
       assert(!row.candidate);
-      excluded.push({ ...identity(row), receiptSha256: fingerprint(row), origin: origin(owner) });
+      excluded.push({ ...identity(row), receiptSha256: fingerprint(receipt), origin: origin(owner) });
       domains.push({ ...identity(row), quarantine: row.quarantine });
     } else domains.push({ ...identity(row), origin: origin(owner), candidate: row.candidate });
   }
+  return reportFor(facts, previous, domains, excluded, requested, responses.length, complete, projected?.units);
+}
+
+export function reportFor(facts, previous, domains, excluded, requested, responseCount, complete, units) {
   const { data, coverage, rejected, discoveries } = mergeDomains(facts, domains);
+  if (units) verifyDependencies(domains, data);
   for (const row of coverage.domains) row.selection = requested.has(row.domain) ? "requested" : "retained";
   coverage.requested = requested.size;
-  coverage.responses = responses.length;
+  coverage.responses = responseCount;
   coverage.excluded = excluded;
   const validRows = facts.packets.flatMap(p => rejected.some(r => r.domain === p.domain) ? [] : domains.filter(d => d.domain === p.domain));
   const valid = structuredClone(validRows).map(row => ({ ...row, candidate: { ...row.candidate,
@@ -58,12 +66,22 @@ export function reviewSnapshot(facts, previous, plan, responses) {
   const quality = qualityOf(data);
   const counts = { accepted: 0, pending: coverage.candidateRecords, rejected: rejected.length,
     retainedDomains: facts.packets.length - requested.size };
+  if (units) counts.units = Object.fromEntries(["verified", "review-only", "rejected"].map(disposition =>
+    [disposition, units.filter(u => u.disposition === disposition).length]));
   return {
     status: !mechanicallyValid ? "incomplete" : semanticallyValid ? "unapproved" : "quarantined",
     executionComplete, mechanicallyValid, semanticallyValid,
     counts, coverage, quality, rejected, discoveries, review: decisionsFor(data), releaseReady: false,
+    ...(units && { contract, units }),
+    ...(units && previous.claimReview && selectedFromPrevious(valid, previous) && {
+      retainedSource: { sourceSha256: fingerprint(previous), reviewSha256: previous.reviewSha256 },
+    }),
     domains: valid, preview: data, changes: changes(previous.domains, valid, facts),
   };
+}
+
+function selectedFromPrevious(valid, previous) {
+  return valid.some(row => previous.domains.some(d => row.domain === d.domain && fingerprint(row) === fingerprint(d)));
 }
 
 export function review(plan, responses) {
@@ -71,21 +89,35 @@ export function review(plan, responses) {
 }
 
 export function acceptanceDecision(artifact, approved = false) {
-  const { preview, coverage } = artifact.report;
+  const { preview, coverage, units } = artifact.report;
   const exclusions = coverage.excluded.map(row => ({ ...row, decision: approved ? "exclude" : "pending" }));
+  const claimReview = units && { contract, ...(artifact.derivation && { derivation: artifact.derivation }),
+    ...(artifact.report.retainedSource && { retainedSource: artifact.report.retainedSource }),
+    units: units.map(u => ({ id: u.id, unitSha256: fingerprint(u),
+      decision: !approved ? "pending" : u.disposition === "verified" ? "accept" : "exclude" })) };
   return { candidateSha256: fingerprint(artifact), decisions: decisionsFor(preview, approved ? "accept" : "pending"),
-    ...(exclusions.length && { exclusions }) };
+    ...(exclusions.length && { exclusions }), ...(claimReview && { claimReview }) };
 }
 
 // Called only after independent replay of the whole artifact. Deployment
 // authorization to spend and approval to propose a snapshot are separate.
 export function approveSnapshot(artifact, env) {
   const { plan, report } = artifact;
+  assert(!artifact.derivation && !artifact.kind);
   assert(plan.mode !== "diagnostic", "Diagnostic runs cannot be approved");
   assert.equal(env.APPROVE_DIGEST, fingerprint(artifact), "approval digest mismatch");
   assert.equal(plan.runId, env.SOURCE_RUN);
   assert.equal(plan.revision, env.REVIEWED_REVISION);
   assert.equal(plan.profile.mode, "live");
+  return reviewedSource(artifact, env, origin(plan), plan);
+}
+
+// Both callers must replay the entire artifact from their respective trusted
+// inputs before reaching this common final decision and executable test gate.
+export function reviewedSource(artifact, env, provenance, evidence) {
+  const { report } = artifact;
+  assert.equal(env.APPROVE_DIGEST, fingerprint(artifact));
+  assert(!artifact.blockers?.length);
   assert(report.executionComplete && report.mechanicallyValid && report.coverage.analyzed === report.coverage.total);
   const decision = acceptanceDecision(artifact, true);
   if (decision.exclusions) {
@@ -94,13 +126,15 @@ export function approveSnapshot(artifact, env) {
   } else assert(report.status === "unapproved" && report.semanticallyValid && !report.rejected.length);
   assert(qualityOf(report.preview).ready, "Inadequate essential coverage");
   assert.equal(env.DECISIONS_SHA, fingerprint(decision), "Missing exact claim decisions or exclusions");
-  verifyBehavior(report.preview, plan.sourceSha256);
-  const snapshot = { schemaVersion: "1.0.0", status: "approved", sourceSha256: plan.sourceSha256,
-    contractSha256: plan.contractSha256, domains: structuredClone(report.domains), decisions: decision.decisions,
-    ...(decision.exclusions && { exclusions: decision.exclusions, reviewSha256: env.DECISIONS_SHA }) };
+  verifyBehavior(report.preview, evidence.sourceSha256);
+  const snapshot = { schemaVersion: "1.0.0", status: "approved", sourceSha256: evidence.sourceSha256,
+    contractSha256: evidence.contractSha256, domains: structuredClone(report.domains), decisions: decision.decisions,
+    ...(decision.exclusions && { exclusions: decision.exclusions }),
+    ...(decision.claimReview && { claimReview: decision.claimReview }),
+    ...((decision.exclusions || decision.claimReview) && { reviewSha256: env.DECISIONS_SHA }) };
   // Keep the installed claim receipt stable. The source seal additionally
   // binds the maintainer's decision for every withheld domain.
-  const source = seal(snapshot, origin(plan), env.APPROVE_DIGEST, decisionHash(report.preview, env.APPROVE_DIGEST));
+  const source = seal(snapshot, provenance, env.APPROVE_DIGEST, decisionHash(report.preview, env.APPROVE_DIGEST));
   verifySource(source);
   return source;
 }
