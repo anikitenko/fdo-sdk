@@ -230,13 +230,20 @@ export function parseProvider(bytes, profile, key, probe, http = { status: 200, 
     // A reasoning model can prepend one opaque item. Never accept a tool,
     // a second message or any visible content as part of this prefix.
     const item = response.output[0];
-    const index = reasoning && item?.type === "reasoning" ? 1 : 0;
+    const index = item?.type === "reasoning" ? 1 : 0;
     if (index) {
-      requireValue("output.reasoning", "/output/0", "opaque reasoning item", item,
-        (item.status == null || item.status === "completed") &&
-        (item.summary == null || (Array.isArray(item.summary) && !item.summary.length)) &&
-        item.content == null && item.encrypted_content == null &&
-        Object.keys(item).every(k => ["id", "type", "summary", "content", "status", "encrypted_content"].includes(k)));
+      // Treat encrypted_content as opaque transport metadata. Never copy the
+      // item into a receipt or diagnostic, even on a validation failure.
+      reason = "invalid-reasoning-envelope";
+      const empty = value => value == null || (Array.isArray(value) && value.length === 0);
+      const opaque = value => typeof value === "string" && /^[!-~]+$/.test(value);
+      const valid = reasoning && (item.status == null || item.status === "completed") &&
+        (!Object.hasOwn(item, "id") || opaque(item.id)) &&
+        empty(item.summary) && empty(item.content) &&
+        (item.encrypted_content == null || opaque(item.encrypted_content)) &&
+        Object.keys(item).every(k => ["id", "type", "summary", "content", "status", "encrypted_content"].includes(k));
+      requireValue("output.reasoning", "/output/0", "opaque reasoning item", "invalid envelope", Boolean(valid));
+      reason = "refusal-or-incomplete";
     }
     requireValue("output.count", "/output", index + 1, response.output.length);
     const message = response.output[index];

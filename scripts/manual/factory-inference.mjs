@@ -118,7 +118,8 @@ export async function runInference(inputs, env, {
       const outcome = ["timeout", "rejected-response", "transport-error"].includes(error.message)
         ? error.message : "stopped";
       const reason = ["transport", "invalid-provider-json", "unexpected-model-or-tier", "invalid-or-over-budget-usage",
-        "refusal-or-incomplete", "invalid-or-oversized-candidate"].includes(error.reason) ? error.reason : outcome;
+        "invalid-reasoning-envelope", "refusal-or-incomplete", "invalid-or-oversized-candidate"]
+        .includes(error.reason) ? error.reason : outcome;
       if (error.billing) Object.assign(entry, error.billing);
       entry.status = outcome;
       if (diagnosticOnly) record(i, entry, { phase: outcome === "rejected-response" ? "response" : "transport", code: reason });
