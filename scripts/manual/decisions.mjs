@@ -32,8 +32,13 @@ try {
   }
   if (!decisions) console.log(JSON.stringify(expected, null, 2));
   else {
-    assert(fs.statSync(decisions).size <= 1024 * 1024);
-    const reviewed = JSON.parse(fs.readFileSync(decisions));
+    const stat = fs.lstatSync(decisions);
+    assert(stat.isFile() && stat.size <= 1024 * 1024);
+    const rawDecision = fs.readFileSync(decisions, "utf8").trim();
+    const reviewed = JSON.parse(rawDecision);
+    // Reject duplicate keys, including escaped spellings. Allow the helper's
+    // indented format and a compact file.
+    assert(rawDecision === JSON.stringify(reviewed) || rawDecision === JSON.stringify(reviewed, null, 2));
     assert.deepEqual(reviewed, expected, "Every claim, exclusion or repair requires an exact decision.");
     console.log(hash(expected));
   }

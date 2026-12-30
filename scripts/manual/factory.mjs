@@ -79,7 +79,8 @@ async function main() {
     save("candidate.json", candidate);
     const { status, coverage, counts, executionComplete, mechanicallyValid, semanticallyValid, quality } = candidate.report;
     console.log(JSON.stringify({ candidateSha256, status, accounting: candidate.accounting, cumulativeAccounting: candidate.cumulativeAccounting,
-      executionComplete, mechanicallyValid, semanticallyValid, quarantinedDomains: candidate.responses.filter(r => r.quarantine).length,
+      executionComplete, mechanicallyValid, semanticallyValid, quarantinedDomains: coverage.excluded.length,
+      quarantinedReceipts: candidate.responses.filter(r => r.quarantine).length,
       essentialCoverage: quality.ready, coverageGaps: quality.gaps, releaseReady: false,
       analyzed: coverage.analyzed, total: coverage.total, abstained: coverage.abstained,
       indexedDomains: coverage.indexedDomains, actionableDomains: coverage.actionableDomains, counts }));

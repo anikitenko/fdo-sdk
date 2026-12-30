@@ -16,7 +16,7 @@ export const requirements = {
   ui: ["disabled-tab"],
   teardown: ["view-teardown", "mounted-bindings"],
 };
-const compositions = {
+export const compositions = {
   persistentWrite: ["json-storage", "json-mutation", "json-successful-write"],
   retry: ["json-failed-write-before-later-success", "json-retry-same-value-after-failed-flush", "json-successful-write"],
   resourceLifetime: ["acquire-resource", "shutdown"],

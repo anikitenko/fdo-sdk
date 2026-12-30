@@ -97,7 +97,7 @@ export function checkClaim(claim, packet, recipe, reject, fail) {
     return;
   }
   const expected = optionsFor(packet).find(q => q.when === claim.when && q.subject === subject);
-  if (!expected) fail("missing scoped implementation or executable witness", "when");
+  if (!expected) return fail("missing scoped implementation or executable witness", "when");
   for (const k of fields) {
     if ((k === "relation" && recipe) || claim[k] === expected[k]) continue;
     const reason = "contradictory " + k + " for " + expected.when;

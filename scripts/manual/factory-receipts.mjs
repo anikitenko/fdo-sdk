@@ -1,9 +1,13 @@
 // Dependency-free collection boundary. Only the trusted request supplies a
 // slot identity. The model supplies neither a disposition nor a diagnostic.
 import assert from "node:assert/strict";
-import { checkDomainShape, DomainShapeError } from "../lib/knowledge-domain.mjs";
+import { checkDomainShape, claimInstructions, domainSchema, DomainShapeError } from "../lib/knowledge-domain.mjs";
+import { contract } from "../lib/knowledge-claims.mjs";
+import { grounded } from "../lib/knowledge-projection.mjs";
 import { mergeDomains } from "../lib/knowledge-snapshot.mjs";
 import { hash, meter } from "./proposal-contract.mjs";
+
+export const domainCandidateBytes = 24576;
 
 const codes = {
   schema: "invalid-candidate-json invalid-domain-shape",
@@ -19,11 +23,59 @@ const fields = new Set(("version domain concepts rules recipes aliases observati
   "id conceptId ruleId ruleIds terms symbolIds relatedSymbolIds evidence relation subject scope receiver action " +
   "when outcome intent steps operations reason").split(" "));
 
-function diagnostic({ phase = "semantic", code, path }) {
-  assert(Object.hasOwn(codes, phase) && codes[phase].split(" ").includes(code), "Unknown rejection code");
+function diagnostic({ phase = "semantic", code, path }, claims = false) {
+  if (claims) assert(phase === "schema" || phase === "authority", "Semantic quarantine at collection");
+  const oversized = claims && phase === "schema" && code === "normalized-candidate-oversized" && path === "";
+  assert(oversized || (Object.hasOwn(codes, phase) && codes[phase].split(" ").includes(code)), "Unknown rejection code");
   assert(typeof path === "string" && (path === "" || (path.startsWith("/") && path.length <= 100 &&
     path.slice(1).split("/").every(k => fields.has(k) || /^\d{1,3}$/.test(k)))));
   return { phase, code, path };
+}
+
+// v5 receipts retain inert discovery, never model-supplied prose or handles.
+// Intern *all* definitions and references together. Even dangling and duplicate
+// identifiers keep exactly the original equality relation. Traversal order is
+// fixed independently of JSON property order and never decides a conflict.
+function normalized(packet, schema, candidate, replay = false) {
+  const subjects = schema.$defs.target.enum, conditions = schema.$defs.when.enum;
+  const operations = new Set(packet.sequences?.flatMap(s => s.operations));
+  const handles = new Map();
+  function handle(id) {
+    if (!handles.has(id)) handles.set(id, "h" + handles.size.toString(36));
+    return handles.get(id);
+  }
+  function inert(value, supported) {
+    if (supported(value)) return value;
+    // These tokens are opaque exclusions, not evidence or recoverable text.
+    // Only the sealed artifact and ledger attest to the original text digest.
+    if (replay) {
+      assert(/^z[a-f0-9]{32}$/.test(value), "Unbounded discovery metadata");
+      return value;
+    }
+    const token = "z" + hash(value).slice(0, 32);
+    assert(!supported(token), "Redaction conflicts with an SDK identity");
+    return token;
+  }
+  const label = term => inert(term, value => grounded(value, subjects, conditions));
+  const data = structuredClone(candidate);
+  for (const group of ["concepts", "rules", "recipes", "observations", "compositions"])
+    for (const row of data[group]) row.id = handle(row.id);
+  for (const row of [...data.rules, ...data.recipes]) row.conceptId = handle(row.conceptId);
+  for (const row of data.aliases) row.ruleId = handle(row.ruleId);
+  for (const row of data.compositions) row.ruleIds = row.ruleIds.map(handle);
+  for (const row of [...data.concepts, ...data.aliases]) row.terms = row.terms.map(label);
+  for (const row of [...data.recipes, ...data.observations, ...data.compositions]) row.intent = label(row.intent);
+  for (const row of data.observations)
+    row.operations = row.operations.map(op => inert(op, value => operations.has(value)));
+  return data;
+}
+
+function slot(context, domain, digest) {
+  const packets = context.packets.filter(p => p.domain === domain);
+  assert(packets.length === 1 && packets[0].digest === digest, "Missing or changed packet");
+  const { digest: expected, ...content } = packets[0];
+  assert(hash(content) === expected, "Stale SDK packet");
+  return packets[0];
 }
 
 // The previous accepted rows take precedence over a repair that conflicts
@@ -45,11 +97,16 @@ function checkRows(context, rows, probe) {
 
 export function collectReceipt(context, request, result, previous, probe) {
   const { domain, digest, body } = request;
+  assert(context.contract === undefined || context.contract === contract);
+  const claims = context.contract === contract;
+  const packet = claims && slot(context, domain, digest);
+  if (claims) assert(body.instructions === claimInstructions && JSON.stringify(packet) === body.input &&
+    hash(domainSchema(packet)) === hash(body.text.format.schema));
   const { text, usage, estimatedMicroUsd } = result;
   const receipt = { domain, digest, usage, estimatedMicroUsd };
   let candidate;
   const reject = (error, expected) => {
-    const quarantine = diagnostic(error);
+    const quarantine = diagnostic(error, claims);
     if (probe) {
       const actual = error.path ? error.path.slice(1).split("/").reduce((row, key) => row?.[key], candidate) : text;
       const constraint = error.code === "unsupported-label" ? "match " + expected.replace(/^outside |^invalid /, "") : expected;
@@ -87,6 +144,13 @@ export function collectReceipt(context, request, result, previous, probe) {
     return reject(invalid);
   }
   probe?.stage("candidate.canonical");
+  if (claims) {
+    const safe = normalized(packet, body.text.format.schema, candidate);
+    if (Buffer.byteLength(JSON.stringify(safe)) > domainCandidateBytes)
+      return reject({ phase: "schema", code: "normalized-candidate-oversized", path: "" });
+    probe?.stage("candidate.normalized");
+    return { ...receipt, candidate: safe, textSha256: hash(text) };
+  }
   const row = { ...receipt, candidate };
   const failures = checkRows(context, [...previous.filter(r => !r.quarantine), row], probe);
   if (!failures.length) {
@@ -100,24 +164,37 @@ export function collectReceipt(context, request, result, previous, probe) {
 export function receiptEntry(row) {
   return row.quarantine
     ? { status: "quarantined", textSha256: row.textSha256, quarantine: row.quarantine }
-    : { status: row.candidate.concepts.length ? "received" : "abstained", candidateSha256: hash(row.candidate) };
+    : { status: row.candidate.concepts.length || (row.textSha256 && !row.candidate.abstentions.length)
+      ? "received" : "abstained", candidateSha256: hash(row.candidate),
+      ...(row.textSha256 && { textSha256: row.textSha256 }) };
 }
 
 // Withheld bytes cannot be reinterpreted, recovered or promoted. Audit their
 // digest, closed metadata, immutable artifact binding and metering instead.
 export function verifyReceipts(context, responses, plan, profileAt) {
   assert(Array.isArray(responses) && responses.length <= plan.packets.length);
+  const claims = plan.version === "factory-v5";
+  assert(claims ? context.contract === contract && plan.mode !== "diagnostic" &&
+    plan.profile.limits.candidateBytes === domainCandidateBytes
+    : plan.version === "factory-v4" && context.contract === undefined);
   for (const [i, row] of responses.entries()) {
     const { domain, digest } = plan.packets[i];
+    const packet = claims && slot(context, domain, digest);
     const billed = plan.profile.mode === "live" ? meter(profileAt(plan, i), row.usage) : { usage: null, estimatedMicroUsd: 0 };
     const expected = { domain, digest, ...billed };
+    if (claims || row.quarantine) assert.match(row.textSha256, /^[a-f0-9]{64}$/);
     if (row.quarantine) {
-      assert.match(row.textSha256, /^[a-f0-9]{64}$/);
-      assert.deepEqual(row, { ...expected, quarantine: diagnostic(row.quarantine), textSha256: row.textSha256 });
+      assert.deepEqual(row, { ...expected, quarantine: diagnostic(row.quarantine, claims), textSha256: row.textSha256 });
     } else {
       assert(Buffer.byteLength(JSON.stringify(row.candidate)) <= plan.profile.limits.candidateBytes);
+      if (claims) {
+        const schema = domainSchema(packet);
+        checkDomainShape(schema, row.candidate);
+        assert(hash(normalized(packet, schema, row.candidate, true)) === hash(row.candidate), "Unnormalized discovery");
+        expected.textSha256 = row.textSha256;
+      }
       assert.deepEqual(row, { ...expected, candidate: row.candidate });
     }
   }
-  assert(!checkRows(context, responses.filter(r => !r.quarantine)).length, "Invalid retained candidate");
+  if (!claims) assert(!checkRows(context, responses.filter(r => !r.quarantine)).length, "Invalid retained candidate");
 }

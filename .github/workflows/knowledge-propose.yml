@@ -52,6 +52,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CLAIM_CONTRACT: claim-v1
   KNOWLEDGE_DEBUG: ${{ inputs.debug && 'true' || 'false' }}
   KNOWLEDGE_DEBUG_PUBLIC_KEY: ${{ inputs.debug && vars.KNOWLEDGE_DEBUG_PUBLIC_KEY || '' }}
   FACTORY_ACTION: ${{ inputs.action }}

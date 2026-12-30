@@ -1,5 +1,6 @@
-// Only collectApproved opens a connection. No SDK client, cookie jar, shared
-// connection, redirect handling, retry middleware or configurable endpoint.
+// Only the hosted caller and isolated local qualifier open a connection.
+// No SDK client, cookie jar, shared connection, redirect handling, retry
+// middleware or configurable endpoint.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import https from "node:https";
@@ -115,8 +116,26 @@ function echoesKey(text, key) {
 // metered receipt. Candidate syntax and SDK semantics belong to collection.
 export async function collectApproved(request, env, send = https.request, timeout = AbortSignal.timeout, probe) {
   checkApproval(request, env);
-  const { profile, body } = request;
-  const key = env.OPENAI_API_KEY;
+  return exchange(request, env.OPENAI_API_KEY, send, timeout, probe);
+}
+
+// Local admission owns the exclusive reservation, expiry, inventory and
+// Keychain checks. There is no default sender here or local mode in checkApproval.
+export function assertLocalProcess() {
+  assert(process.platform === "darwin" && process.execArgv.length === 0 &&
+    Object.keys(process.env).every(k => k === "__CF_USER_TEXT_ENCODING"));
+}
+
+export function collectLocal(plan, body, key, send, probe) {
+  if (send === https.request) assertLocalProcess();
+  assert(plan.mode === "local-qualification" && plan.promotable === false);
+  assert(plan.endpoint === endpoint && plan.debug === "private-local" && plan.packets.length === 1);
+  assert(plan.packets[0].requestSha256 === hash(body) && plan.profile.model === "gpt-6-luna");
+  assert(probe && typeof send === "function");
+  return exchange({ profile: plan.profile, body }, key, send, AbortSignal.timeout, probe);
+}
+
+async function exchange({ profile, body }, key, send, timeout, probe) {
   const signal = timeout(profile.limits.timeoutMs);
   let bytes;
   probe?.stage("dispatch");

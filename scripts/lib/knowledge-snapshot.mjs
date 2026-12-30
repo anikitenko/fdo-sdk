@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { asciiCompare, sha256Buffer } from "./authoring-api-lib.mjs";
 import { domainSchema, DomainShapeError, checkDomainShape } from "./knowledge-domain.mjs";
 import { searchLabel, claimHandle } from "./knowledge-labels.mjs";
+import { canonicalTerms, handle, projection, sameStep, workflow } from "./knowledge-projection.mjs";
 
 import { checkClaim } from "./knowledge-behaviors.mjs";
 import { assertReady, decisionsFor, publicDigest } from "./knowledge-quality.mjs";
@@ -67,16 +68,32 @@ function orderedSteps(steps, claim, path, reject) {
 
 function validateDomain(packet, candidate, names, probe) {
   const schema = domainSchema(packet);
+  const projected = candidate?.version === projection;
+  // Not a wire format. One local symbol per core may expand the eight
+  // four-symbol discovery groups. Everything else retains the wire bounds.
+  if (projected) {
+    schema.properties.version.enum = [projection];
+    schema.properties.concepts.maxItems = packet.symbols.length;
+  }
   try { checkDomainShape(schema, candidate); }
   catch (error) {
     if (!(error instanceof DomainShapeError)) throw error;
     fail(error.message, error.path, "schema", "invalid-domain-shape");
   }
   const { concepts, rules, recipes, abstentions, aliases, observations, compositions } = candidate;
+  if (projected) {
+    assert(!aliases.length && !observations.length && !compositions.length);
+    for (const c of concepts) {
+      assert(c.symbolIds.length === 1 && c.id === handle("c", c.symbolIds[0]));
+      assert.deepEqual(c.terms, canonicalTerms(c.symbolIds[0], rules.filter(r => r.conceptId === c.id), names));
+    }
+    for (const r of rules) assert.equal(r.id, handle("r", [r.subject, r.when]));
+    for (const r of recipes) assert.deepEqual({ id: r.id, intent: r.intent }, workflow(r.steps));
+  }
   probe?.stage("domain.labels");
   const conditions = schema.$defs.when.enum;
   function validateText(text, path, group) {
-    if (!searchLabel(text, packet, group))
+    if (!projected && !searchLabel(text, packet, group))
       fail("outside search label grammar", path, "label", "unsupported-label");
   }
   for (const [group, rows] of Object.entries({ concepts, aliases })) {
@@ -191,12 +208,12 @@ function validateDomain(packet, candidate, names, probe) {
     orderedSteps(steps, recipe, path + "/steps", reject);
     output.recipes.push({ ...common(recipe), intent: recipe.intent, steps });
   }
-  for (const [index, c] of output.concepts.entries()) {
+  if (!projected) for (const [index, c] of output.concepts.entries()) {
     const linked = [...output.grammar.filter(r => c.ruleIds.includes(r.id)),
       ...output.recipes.filter(r => c.recipeIds.includes(r.id)).flatMap(r => r.steps)];
     for (const [i, term] of c.terms.entries()) checkLabel(term, linked, concepts[index], `/concepts/${index}/terms/${i}`, reject);
   }
-  for (const [i, r] of output.recipes.entries()) checkLabel(r.intent, r.steps, recipes[i], "/recipes/" + i + "/intent", reject);
+  if (!projected) for (const [i, r] of output.recipes.entries()) checkLabel(r.intent, r.steps, recipes[i], "/recipes/" + i + "/intent", reject);
   for (const id of used) {
     const { kind, path, selector, sha256, symbolIds, role } = evidence.get(id);
     output.sources.push({ id, kind, path, selector, sha256, symbolIds: sorted(symbolIds), ...(role ? { role } : {}) });
@@ -280,7 +297,7 @@ export function mergeDomains(facts, domains, exclusions = [], probe) {
       owners.set(id, fingerprint([e.path, e.selector, e.sha256]));
   }
   const decisionKey = row => owners.get(row.subject) + ":" + row.when;
-  for (const packet of facts.packets) for (const { id } of packet.symbols) {
+  for (const packet of facts.identityPackets ?? facts.packets) for (const { id } of packet.symbols) {
     const name = normalize(id.split(":").at(-1));
     if (!names.has(name)) names.set(name, []);
     names.get(name).push(id);
@@ -395,7 +412,8 @@ export function seal(snapshot, origin, candidateSha256, decisionsSha256) {
 export function verifySource(source) {
   if (source.status === "not_generated") return assert.deepEqual(source, emptySource);
   exactKeys(source, "schemaVersion status sourceSha256 contractSha256 domains decisions approval" +
-    (source.exclusions ? " exclusions reviewSha256" : ""));
+    (source.exclusions ? " exclusions" : "") + (source.claimReview ? " claimReview" : "") +
+    (source.exclusions || source.claimReview ? " reviewSha256" : ""));
   assert(source.schemaVersion === emptySource.schemaVersion && source.status === "approved");
   assert(hex.test(source.sourceSha256) && hex.test(source.contractSha256));
   const { approval, ...snapshot } = source;
@@ -416,10 +434,40 @@ export function verifySource(source) {
       checkOrigin(row.origin);
       assert(row.decision === "exclude" && hex.test(row.digest) && hex.test(row.receiptSha256));
     }
-    assert.equal(source.reviewSha256, fingerprint({ candidateSha256: approval.candidateSha256,
-      decisions: source.decisions, exclusions: source.exclusions }), "altered exclusion decisions");
   }
+  if (source.claimReview) {
+    const { contract, units, derivation, retainedSource } = source.claimReview;
+    exactKeys(source.claimReview, "contract units" + (derivation ? " derivation" : "") +
+      (retainedSource ? " retainedSource" : ""));
+    if (retainedSource) {
+      exactKeys(retainedSource, "sourceSha256 reviewSha256");
+      assert(hex.test(retainedSource.sourceSha256) && hex.test(retainedSource.reviewSha256));
+    }
+    assert(contract === "claim-v1" && Array.isArray(units));
+    unique(units.map(u => u.id));
+    for (const u of units) {
+      exactKeys(u, "id unitSha256 decision");
+      assert(hex.test(u.id) && hex.test(u.unitSha256) && ["accept", "exclude"].includes(u.decision));
+    }
+    if (derivation) {
+      exactKeys(derivation, "kind compilerSha256 ledgerSha256 captureSha256 historicalCandidateSha256");
+      const { kind, ...hashes } = derivation;
+      assert(kind === "offline-requalification-v1" && Object.values(hashes).every(v => hex.test(v)));
+    }
+  }
+  if (source.exclusions || source.claimReview)
+    assert.equal(source.reviewSha256, fingerprint({ candidateSha256: approval.candidateSha256,
+      decisions: source.decisions, ...(source.exclusions && { exclusions: source.exclusions }),
+      ...(source.claimReview && { claimReview: source.claimReview }) }), "altered exclusion decisions");
   const reviewed = [...source.domains, ...(source.exclusions ?? [])];
+  const projected = source.domains.filter(r => r.candidate.version === projection);
+  if (projected.length) {
+    assert(source.claimReview, "Missing unit review");
+    const current = projected.filter(r => fingerprint(r.origin) === fingerprint(approval.origin));
+    const minimum = current.reduce((n, { candidate: c }) =>
+      n + c.concepts.length + c.rules.length + c.recipes.length + c.abstentions.length, 0);
+    assert(source.claimReview.units.filter(u => u.decision === "accept").length >= minimum, "Incomplete unit review");
+  }
   assert(reviewed.length <= 128);
   unique(reviewed.map(d => d.domain));
   assert(reviewed.some(d => fingerprint(d.origin) === fingerprint(approval.origin)), "unknown origin");
@@ -436,7 +484,19 @@ export function selectPackets(facts, source, mode) {
   verifySource(source);
   if (mode === "full") return facts.packets;
   assert(mode === "incremental" && source.status === "approved", "full bootstrap required");
-  return facts.packets.filter(p => !source.domains.some(d => d.domain === p.domain && d.digest === p.digest));
+  const unchanged = source.domains.filter(d => facts.packets.some(p => d.domain === p.domain && d.digest === p.digest));
+  const stable = unchanged.flatMap(d => d.candidate.rules);
+  // Even when a recipe packet is unchanged, replacement of a referenced
+  // rule invalidates its prior approval. Select both in the sealed plan.
+  const reusable = unchanged.filter(d => d.candidate.version !== projection ||
+    d.candidate.recipes.every(r => r.steps.every(s => stable.some(rule => sameStep(rule, s)))));
+  return facts.packets.filter(p => !reusable.some(d => d.domain === p.domain));
+}
+
+export function verifyDependencies(domains, data) {
+  for (const { candidate } of domains) if (candidate?.version === projection)
+    for (const recipe of candidate.recipes) for (const step of recipe.steps)
+      assert(data.grammar.some(r => sameStep(r, step)), "Unverified recipe dependency");
 }
 
 export function publishedData(source, facts) {
@@ -451,6 +511,7 @@ export function publishedData(source, facts) {
   assert(exclusions.every(e => facts.packets.some(p => p.domain === e.domain && p.digest === e.digest)));
   const { rejected, data } = mergeDomains(facts, source.domains, exclusions);
   assert(!rejected.length && data.concepts.length, "incomplete or invalid approved snapshot");
+  verifyDependencies(source.domains, data);
   assert.deepEqual(source.decisions, decisionsFor(data, "accept"), "stale claim approvals");
   const guide = { status: "generated", snapshot: { sourceSha256: facts.sourceSha256,
     contractSha256: facts.contractSha256, ...source.approval }, ...data };

@@ -96,7 +96,7 @@ function detail(value) {
   catch { return { seeRawBytes: true }; }
 }
 
-class Probe {
+export class Probe {
   constructor(data = {}, secrets = []) {
     this.data = { ...data, stages: [] };
     this.secrets = secrets;
